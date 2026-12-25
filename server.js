@@ -1,0 +1,285 @@
+import express from 'express';
+import pg from 'pg';
+import { randomBytes, randomUUID, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const { Pool } = pg;
+const app = express();
+const root = path.dirname(fileURLToPath(import.meta.url));
+const port = Number(process.env.PORT || 8080);
+const url = process.env.DATABASE_URL;
+if (!url) throw new Error('DATABASE_URL is required');
+const db = new Pool({ connectionString: url, max: 10 });
+const statuses = ['planned','doing','testing','done'];
+const statusNames = {planned:'Suunnitteilla',doing:'Työn alla',testing:'Testauksessa',done:'Valmiit'};
+const priorities = ['low','normal','high','urgent'];
+const cookieName = 'pp_board_session';
+const sessionDays = 14;
+
+function hashPassword(password) {
+  const salt = randomBytes(16).toString('hex');
+  return salt + ':' + scryptSync(password, salt, 64).toString('hex');
+}
+function verifyPassword(password, hash) {
+  try {
+    const [salt, digest] = hash.split(':');
+    const actual = scryptSync(password, salt, 64);
+    const expected = Buffer.from(digest, 'hex');
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  } catch { return false; }
+}
+const digestToken = token => createHash('sha256').update(token).digest('hex');
+const usernameValid = value => /^[a-zA-Z0-9._-]{2,32}$/.test(value);
+const validPassword = value => typeof value === 'string' && value.length >= 12 && value.length <= 256;
+const text = (value, max = 500) => typeof value === 'string' ? value.trim().slice(0,max) : '';
+const idValid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+const httpError = (status,message) => Object.assign(new Error(message), { status });
+const wrap = fn => (req,res,next) => Promise.resolve(fn(req,res,next)).catch(next);
+
+async function initialize() {
+  await db.query(
+    'CREATE TABLE IF NOT EXISTS users (id uuid PRIMARY KEY, username text UNIQUE NOT NULL, password_hash text NOT NULL, role text NOT NULL CHECK (role IN (\'admin\',\'member\')), active boolean NOT NULL DEFAULT true, created_at timestamptz NOT NULL DEFAULT now());' +
+    'CREATE TABLE IF NOT EXISTS sessions (token_hash text PRIMARY KEY, user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at timestamptz NOT NULL);' +
+    'CREATE TABLE IF NOT EXISTS tasks (id uuid PRIMARY KEY, title text NOT NULL, description text NOT NULL DEFAULT \'\', status text NOT NULL CHECK (status IN (\'planned\',\'doing\',\'testing\',\'done\')), priority text NOT NULL CHECK (priority IN (\'low\',\'normal\',\'high\',\'urgent\')), assignee_id uuid REFERENCES users(id), due_date date, created_by uuid NOT NULL REFERENCES users(id), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), archived_at timestamptz);' +
+    'CREATE TABLE IF NOT EXISTS activity (id uuid PRIMARY KEY, actor_id uuid NOT NULL REFERENCES users(id), task_id uuid REFERENCES tasks(id), action text NOT NULL, details text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());' +
+    'CREATE TABLE IF NOT EXISTS comments (id uuid PRIMARY KEY, task_id uuid NOT NULL REFERENCES tasks(id), author_id uuid NOT NULL REFERENCES users(id), body text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());' +
+    'CREATE INDEX IF NOT EXISTS activity_created_idx ON activity(created_at DESC); CREATE INDEX IF NOT EXISTS comments_task_idx ON comments(task_id, created_at); CREATE INDEX IF NOT EXISTS sessions_exp_idx ON sessions(expires_at);'
+  );
+  const { rows } = await db.query('SELECT count(*)::int AS n FROM users');
+  if (rows[0].n === 0) {
+    const username = (process.env.ADMIN_USERNAME || 'fr0sti').trim().toLowerCase();
+    const password = process.env.ADMIN_PASSWORD;
+    if (!usernameValid(username) || !validPassword(password)) throw new Error('Set ADMIN_USERNAME and a minimum 12-character ADMIN_PASSWORD for initial setup');
+    await db.query('INSERT INTO users (id,username,password_hash,role) VALUES ($1,$2,$3,\'admin\') ON CONFLICT (username) DO NOTHING',[randomUUID(),username,hashPassword(password)]);
+  }
+  await db.query('DELETE FROM sessions WHERE expires_at < now()');
+}
+async function transaction(fn) {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch(error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+}
+async function log(client, actor, action, details, taskId = null) {
+  await client.query('INSERT INTO activity (id,actor_id,task_id,action,details) VALUES ($1,$2,$3,$4,$5)',[randomUUID(),actor,taskId,action,details]);
+}
+function sessionToken(req) {
+  const part = (req.headers.cookie || '').split(';').map(v=>v.trim()).find(v=>v.startsWith(cookieName+'='));
+  const value = part?.slice(cookieName.length+1) || '';
+  return /^[a-f0-9]{64}$/.test(value) ? value : null;
+}
+async function auth(req,res,next) {
+  const token = sessionToken(req);
+  if (!token) return res.status(401).json({error:'Kirjaudu sisään.'});
+  const result = await db.query('SELECT u.id,u.username,u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at>now() AND u.active=true',[digestToken(token)]);
+  if (!result.rows.length) return res.status(401).json({error:'Kirjaudu sisään.'});
+  req.user = result.rows[0];
+  next();
+}
+function admin(req,res,next) {
+  if(req.user.role!=='admin') return res.status(403).json({error:'Vain ylläpitäjälle.'});
+  next();
+}
+
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use((req,res,next)=>{
+  res.setHeader('X-Content-Type-Options','nosniff');
+  res.setHeader('X-Frame-Options','DENY');
+  res.setHeader('Referrer-Policy','same-origin');
+  res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+  // Same-origin requests only for browser state changes.
+  if (req.path.startsWith('/api/') && !['GET','HEAD','OPTIONS'].includes(req.method)) {
+    const origin = req.get('origin');
+    if (origin && new URL(origin).host !== req.get('host')) return res.status(403).json({error:'Pyyntö estetty.'});
+    if (req.get('sec-fetch-site') === 'cross-site') return res.status(403).json({error:'Pyyntö estetty.'});
+  }
+  next();
+});
+app.use(express.json({limit:'80kb'}));
+app.use('/api', (req,res,next)=>{res.setHeader('Cache-Control','no-store');next();});
+app.get('/health',(req,res)=>res.status(200).send('ok'));
+
+const loginAttempts = new Map();
+const dummyHash=hashPassword('not-a-real-password');
+app.post('/api/login',wrap(async(req,res)=>{
+  const username = text(req.body?.username,32).toLowerCase();
+  const password = req.body?.password;
+  const key = req.ip || 'unknown';
+  const now=Date.now();
+  for (const [k,v] of loginAttempts) if(v.until<now) loginAttempts.delete(k);
+  let attempt=loginAttempts.get(key);
+  if(!attempt){attempt={count:0,until:now+15*60*1000};loginAttempts.set(key,attempt);}
+  if(attempt.count>=15) throw httpError(429,'Liikaa kirjautumisyrityksiä. Yritä myöhemmin.');
+  attempt.count++;
+  if(!usernameValid(username)||typeof password!=='string'||password.length>256) throw httpError(400,'Virheellinen tunnus tai salasana.');
+  const result=await db.query('SELECT id,username,password_hash,role,active FROM users WHERE username=$1',[username]);
+  const user=result.rows[0];
+  const valid=verifyPassword(password,user?.password_hash||dummyHash);
+  if(!user?.active||!valid) throw httpError(401,'Virheellinen tunnus tai salasana.');
+  loginAttempts.delete(key);
+  const token = randomBytes(32).toString('hex');
+  await db.query('INSERT INTO sessions (token_hash,user_id,expires_at) VALUES ($1,$2,now()+($3::int * interval \'1 day\'))',[digestToken(token),user.id,sessionDays]);
+  res.cookie(cookieName,token,{httpOnly:true,secure:process.env.NODE_ENV==='production',sameSite:'lax',path:'/',maxAge:sessionDays*86400000});
+  res.json({user:{id:user.id,username:user.username,role:user.role}});
+}));
+app.post('/api/logout',wrap(async(req,res)=>{
+  const token=sessionToken(req);
+  if(token) await db.query('DELETE FROM sessions WHERE token_hash=$1',[digestToken(token)]);
+  res.clearCookie(cookieName,{httpOnly:true,secure:process.env.NODE_ENV==='production',sameSite:'lax',path:'/'});
+  res.json({ok:true});
+}));
+app.use('/api',wrap(auth));
+app.get('/api/me',(req,res)=>res.json({user:req.user}));
+
+app.get('/api/board',wrap(async(req,res)=>{
+  const [tasks,members,activity,comments]=await Promise.all([
+    db.query('SELECT t.*,t.due_date::text AS due_date,u.username AS assignee,c.username AS creator FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id JOIN users c ON c.id=t.created_by ORDER BY t.created_at DESC'),
+    db.query('SELECT id,username,role,active FROM users ORDER BY username'),
+    db.query('SELECT a.*,u.username AS actor,t.title AS task_title FROM activity a JOIN users u ON u.id=a.actor_id LEFT JOIN tasks t ON t.id=a.task_id ORDER BY a.created_at DESC LIMIT 500'),
+    db.query('SELECT c.*,u.username AS author FROM comments c JOIN users u ON u.id=c.author_id ORDER BY c.created_at ASC')
+  ]);
+  res.json({tasks:tasks.rows,members:members.rows,activity:activity.rows,comments:comments.rows});
+}));
+
+function normalizeTask(input, base={}) {
+  const title = input.title===undefined ? base.title : text(input.title,120);
+  const description = input.description===undefined ? base.description || '' : text(input.description,8000);
+  const status = input.status===undefined ? base.status || 'planned' : input.status;
+  const priority = input.priority===undefined ? base.priority || 'normal' : input.priority;
+  const assignee_id = input.assignee_id===undefined ? base.assignee_id || null : input.assignee_id || null;
+  const due_date = input.due_date===undefined ? base.due_date || null : input.due_date || null;
+  if (!title) throw httpError(400,'Tehtävän nimi puuttuu.');
+  if(!statuses.includes(status)||!priorities.includes(priority)) throw httpError(400,'Virheellinen tila tai prioriteetti.');
+  if(assignee_id && !idValid(assignee_id)) throw httpError(400,'Virheellinen vastuuhenkilö.');
+  if(due_date) {
+    if(typeof due_date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(due_date)) throw httpError(400,'Virheellinen määräaika.');
+    const d=new Date(due_date+'T00:00:00Z');
+    if(!Number.isFinite(d.getTime())||d.toISOString().slice(0,10)!==due_date) throw httpError(400,'Virheellinen määräaika.');
+  }
+  return {title,description,status,priority,assignee_id,due_date};
+}
+async function validateAssignee(client, assignee, previous=null) {
+  if(!assignee || assignee===previous) return;
+  const q=await client.query('SELECT id FROM users WHERE id=$1 AND active=true',[assignee]);
+  if(!q.rowCount) throw httpError(400,'Vastuuhenkilö ei ole käytettävissä.');
+}
+app.post('/api/tasks',wrap(async(req,res)=>{
+  const data=normalizeTask(req.body||{});
+  const id=randomUUID();
+  await transaction(async(client)=>{
+    await validateAssignee(client,data.assignee_id);
+    await client.query('INSERT INTO tasks (id,title,description,status,priority,assignee_id,due_date,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',[id,data.title,data.description,data.status,data.priority,data.assignee_id,data.due_date,req.user.id]);
+    await log(client,req.user.id,'created','Loi tehtävän "'+data.title+'"',id);
+  });
+  res.status(201).json({id});
+}));
+app.patch('/api/tasks/:id',wrap(async(req,res)=>{
+  if(!idValid(req.params.id)) throw httpError(404,'Tehtävää ei löytynyt.');
+  await transaction(async(client)=>{
+    const result=await client.query('SELECT *,due_date::text AS due_date FROM tasks WHERE id=$1 FOR UPDATE',[req.params.id]);
+    const old=result.rows[0];if(!old) throw httpError(404,'Tehtävää ei löytynyt.');
+    if(old.archived_at) throw httpError(409,'Palauta tehtävä ennen muokkaamista.');
+    const data=normalizeTask(req.body||{},old);
+    await validateAssignee(client,data.assignee_id,old.assignee_id);
+    const changes=[];
+    if(data.status!==old.status) changes.push('siirsi tehtävän tilaan '+statusNames[data.status]);
+    if(data.title!==old.title) changes.push('muutti tehtävän nimeä');
+    if(data.description!==old.description) changes.push('muokkasi kuvausta');
+    if(data.priority!==old.priority) changes.push('muutti prioriteettia');
+    if(data.due_date!==old.due_date) changes.push(data.due_date?'asetti määräajan '+data.due_date:'poisti määräajan');
+    if(data.assignee_id!==old.assignee_id) {
+      const member=data.assignee_id?(await client.query('SELECT username FROM users WHERE id=$1',[data.assignee_id])).rows[0]:null;
+      changes.push(member?'asetti vastuuhenkilöksi '+member.username:'poisti vastuuhenkilön');
+    }
+    if(!changes.length) return;
+    await client.query('UPDATE tasks SET title=$2,description=$3,status=$4,priority=$5,assignee_id=$6,due_date=$7,updated_at=now() WHERE id=$1',[old.id,data.title,data.description,data.status,data.priority,data.assignee_id,data.due_date]);
+    await log(client,req.user.id,'updated',changes.join(', '),old.id);
+  });
+  res.json({ok:true});
+}));
+app.post('/api/tasks/:id/archive',wrap(async(req,res)=>{
+  if(!idValid(req.params.id)) throw httpError(404,'Tehtävää ei löytynyt.');
+  const archived = req.body?.archived!==false;
+  await transaction(async(client)=>{
+    const found=await client.query('SELECT id,title,archived_at FROM tasks WHERE id=$1 FOR UPDATE',[req.params.id]);
+    const task=found.rows[0];if(!task) throw httpError(404,'Tehtävää ei löytynyt.');
+    if(Boolean(task.archived_at)===archived) return;
+    await client.query('UPDATE tasks SET archived_at=CASE WHEN $2 THEN now() ELSE NULL END,updated_at=now() WHERE id=$1',[task.id,archived]);
+    await log(client,req.user.id,archived?'archived':'restored',archived?'Arkistoi tehtävän':'Palautti tehtävän',task.id);
+  });
+  res.json({ok:true});
+}));
+app.post('/api/tasks/:id/comments',wrap(async(req,res)=>{
+  const body=text(req.body?.body,4000);
+  if(!body)throw httpError(400,'Kommentti ei voi olla tyhjä.');
+  if(!idValid(req.params.id))throw httpError(404,'Tehtävää ei löytynyt.');
+  await transaction(async(client)=>{
+    const result=await client.query('SELECT id,archived_at FROM tasks WHERE id=$1 FOR UPDATE',[req.params.id]);
+    if(!result.rowCount)throw httpError(404,'Tehtävää ei löytynyt.');
+    if(result.rows[0].archived_at)throw httpError(409,'Tehtävä on arkistoitu.');
+    await client.query('INSERT INTO comments (id,task_id,author_id,body) VALUES ($1,$2,$3,$4)',[randomUUID(),req.params.id,req.user.id,body]);
+    await log(client,req.user.id,'commented','Kommentoi tehtävää',req.params.id);
+  });
+  res.status(201).json({ok:true});
+}));
+app.post('/api/activity',wrap(async(req,res)=>{
+  const detail=text(req.body?.details,2000);
+  if(!detail)throw httpError(400,'Kirjaus ei voi olla tyhjä.');
+  await log(db,req.user.id,'manual',detail);
+  res.status(201).json({ok:true});
+}));
+
+app.post('/api/members',admin,wrap(async(req,res)=>{
+  const username=text(req.body?.username,32).toLowerCase();
+  const password=req.body?.password;
+  if(!usernameValid(username)||!validPassword(password)) throw httpError(400,'Käyttäjätunnus 2–32 merkkiä, salasana vähintään 12 merkkiä.');
+  const id=randomUUID();
+  try{await transaction(async(client)=>{
+    await client.query('INSERT INTO users(id,username,password_hash,role) VALUES($1,$2,$3,\'member\')',[id,username,hashPassword(password)]);
+    await log(client,req.user.id,'member','Lisäsi käyttäjän '+username);
+  });}catch(e){if(e.code==='23505')throw httpError(409,'Käyttäjätunnus on jo käytössä.');throw e;}
+  res.status(201).json({id});
+}));
+app.patch('/api/members/:id',admin,wrap(async(req,res)=>{
+  const id=req.params.id;
+  if(!idValid(id))throw httpError(404,'Käyttäjää ei löytynyt.');
+  if(id===req.user.id)throw httpError(400,'Et voi sulkea omaa tunnustasi.');
+  if(typeof req.body?.active!=='boolean')throw httpError(400,'Virheellinen tila.');
+  await transaction(async(client)=>{
+    const q=await client.query('UPDATE users SET active=$2 WHERE id=$1 AND role=\'member\' RETURNING username',[id,req.body.active]);
+    if(!q.rowCount)throw httpError(404,'Käyttäjää ei löytynyt.');
+    if(!req.body.active)await client.query('DELETE FROM sessions WHERE user_id=$1',[id]);
+    await log(client,req.user.id,'member',(req.body.active?'Aktivoi käyttäjän ':'Sulki käyttäjän ')+q.rows[0].username);
+  });
+  res.json({ok:true});
+}));
+app.post('/api/password',wrap(async(req,res)=>{
+  const current=req.body?.current, replacement=req.body?.replacement;
+  if(typeof current!=='string'||current.length>256||!validPassword(replacement))throw httpError(400,'Uusi salasana vähintään 12 merkkiä.');
+  const q=await db.query('SELECT password_hash FROM users WHERE id=$1',[req.user.id]);
+  if(!verifyPassword(current,q.rows[0].password_hash))throw httpError(400,'Nykyinen salasana on väärin.');
+  await transaction(async(client)=>{
+    await client.query('UPDATE users SET password_hash=$2 WHERE id=$1',[req.user.id,hashPassword(replacement)]);
+    await client.query('DELETE FROM sessions WHERE user_id=$1 AND token_hash<>$2',[req.user.id,digestToken(sessionToken(req))]);
+  });
+  res.json({ok:true});
+}));
+
+app.use('/api',(req,res)=>res.status(404).json({error:'Toimintoa ei löytynyt.'}));
+app.use(express.static(path.join(root,'public'),{index:'index.html'}));
+app.use((req,res)=>res.status(404).send('Sivua ei löytynyt.'));
+app.use((err,req,res,next)=>{
+  if(!err.status || err.status>=500) console.error('Request error:',err.message);
+  res.status(err.status && err.status>=400 && err.status<600 ? err.status : 500).json({error:err.status && err.status<500 ? err.message : 'Palvelimella tapahtui virhe.'});
+});
+
+await initialize();
+app.listen(port,'0.0.0.0',()=>console.log('PP board listening on port '+port));

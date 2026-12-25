@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="fi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111318">
+  <title>PP · Työtaulu</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <section id="loginScreen" class="login-shell" hidden>
+    <div class="login-panel">
+      <div class="brand-mark">PP</div>
+      <h1>Työtaulu</h1>
+      <p>Kirjaudu työtilaasi.</p>
+      <form id="loginForm" class="form-stack">
+        <label>Käyttäjätunnus<input name="username" autocomplete="username" required autofocus maxlength="32"></label>
+        <label>Salasana<input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>
+        <div id="loginError" class="form-error" role="alert"></div>
+        <button class="primary-button wide" type="submit">Kirjaudu</button>
+      </form>
+    </div>
+  </section>
+  <div id="appShell" class="app-shell" hidden>
+    <aside class="sidebar">
+      <div class="brand"><div class="brand-mark">PP</div><div><strong>Työtaulu</strong><small>Pohjois-Pohjanmaa</small></div></div>
+      <nav class="navigation" aria-label="Työtila">
+        <div class="nav-caption">TYÖTILA</div>
+        <button data-view="board" class="nav-item active"><span class="nav-icon">▥</span><span>Tehtävätaulu</span></button>
+        <button data-view="schedule" class="nav-item"><span class="nav-icon">▦</span><span>Aikataulu</span></button>
+        <button data-view="activity" class="nav-item"><span class="nav-icon">≡</span><span>Tapahtumaloki</span></button>
+        <button data-view="archive" class="nav-item"><span class="nav-icon">▤</span><span>Arkisto</span></button>
+        <div class="nav-caption admin-only" hidden>HALLINTA</div>
+        <button data-view="members" class="nav-item admin-only" hidden><span class="nav-icon">◎</span><span>Käyttäjät</span></button>
+      </nav>
+      <div class="sidebar-bottom">
+        <button id="accountButton" class="account-button"><span id="profileAvatar" class="avatar">F</span><span class="account-info"><strong id="profileName">—</strong><small id="profileRole"></small></span><span class="muted">•••</span></button>
+        <button id="logoutButton" class="nav-item logout-button"><span class="nav-icon">↪</span><span>Kirjaudu ulos</span></button>
+      </div>
+    </aside>
+    <main class="main-content">
+      <header class="topbar"><div class="heading-path"><span>Työtila</span><span class="slash">/</span><strong id="breadcrumb">Tehtävätaulu</strong></div><div id="today" class="today"></div></header>
+      <section id="mainView" class="page"></section>
+    </main>
+  </div>
+  <dialog id="dialog" class="dialog"><div id="dialogContent"></div></dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <div id="boot" class="boot"><div class="brand-mark">PP</div><span>Ladataan yhteistä työtilaa...</span></div>
+</body>
+</html>
