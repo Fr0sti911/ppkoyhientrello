@@ -1,9 +1,10 @@
 const $=id=>document.getElementById(id);
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const statuses=[['planned','Suunnitteilla'],['doing','Työn alla'],['testing','Testauksessa'],['done','Valmiit']];
+const bugStatuses=[['planned','Ilmoitettu'],['doing','Korjauksessa'],['testing','Testauksessa'],['done','Korjattu']];
 const priorities=[['low','Matala'],['normal','Normaali'],['high','Korkea'],['urgent','Kiireellinen']];
-const names={board:'Tehtävätaulu',schedule:'Aikataulu',activity:'Tapahtumaloki',archive:'Arkisto',members:'Käyttäjät'};
-const statusName=key=>statuses.find(x=>x[0]===key)?.[1]||key;
+const names={board:'Tehtävätaulu',bugs:'Bugit',schedule:'Aikataulu',activity:'Tapahtumaloki',archive:'Arkisto',members:'Käyttäjät'};
+const statusName=(key,kind='task')=>(kind==='bug'?bugStatuses:statuses).find(x=>x[0]===key)?.[1]||key;
 const priorityName=key=>priorities.find(x=>x[0]===key)?.[1]||key;
 const state={user:null,view:'board',tasks:[],members:[],activity:[],comments:[],search:'',person:'',status:'',drag:null};
 let toastTimer;
@@ -59,12 +60,13 @@ function pageHeader(title,description,button=''){
   return '<div class="page-header"><div class="page-heading"><h1>'+esc(title)+'</h1><p>'+esc(description)+'</p></div>'+button+'</div>';
 }
 const addTaskButton='<button class="primary-button" data-action="new-task">+ Uusi tehtävä</button>';
+const addBugButton='<button class="primary-button" data-action="new-task" data-kind="bug">+ Uusi bugi</button>';
 function filterToolbar(type){
   let personOptions=option('','Kaikki henkilöt',state.person);
   for(const member of state.members)personOptions+=option(member.id,member.username,state.person);
   let statusOptions=option('','Kaikki tilat',state.status);
-  for(const [key,name] of statuses)statusOptions+=option(key,name,state.status);
-  return '<div class="toolbar"><div class="toolbar-left"><div class="search-wrap"><input id="filterSearch" placeholder="'+(type==='activity'?'Hae lokista':'Hae tehtäviä')+'" aria-label="Haku" value="'+esc(state.search)+'"></div><select id="filterPerson" aria-label="Suodata henkilön mukaan">'+personOptions+'</select>'+(type==='schedule'?'<select id="filterStatus" aria-label="Suodata tilan mukaan">'+statusOptions+'</select>':'')+'</div><div class="toolbar-right"><span class="count-label" id="resultCount"></span></div></div>';
+  for(const [key,name] of [['planned','Avoin'],['doing','Työn alla / korjauksessa'],['testing','Testauksessa'],['done','Valmis / korjattu']])statusOptions+=option(key,name,state.status);
+  return '<div class="toolbar"><div class="toolbar-left"><div class="search-wrap"><input id="filterSearch" placeholder="'+(type==='activity'?'Hae lokista':type==='bugs'?'Hae bugeja':'Hae tehtäviä')+'" aria-label="Haku" value="'+esc(state.search)+'"></div><select id="filterPerson" aria-label="Suodata henkilön mukaan">'+personOptions+'</select>'+(type==='schedule'?'<select id="filterStatus" aria-label="Suodata tilan mukaan">'+statusOptions+'</select>':'')+'</div><div class="toolbar-right"><span class="count-label" id="resultCount"></span></div></div>';
 }
 function setView(view){
   if(view==='members'&&state.user?.role!=='admin')return;
@@ -78,8 +80,10 @@ function renderView(){
   let content='';
   if(state.view==='board'){
     content=pageHeader('Tehtävätaulu','Suunnittele, jaa ja seuraa tehtäviä.',addTaskButton)+filterToolbar('board');
+  }else if(state.view==='bugs'){
+    content=pageHeader('Bugit','Ilmoita viat, seuraa korjauksia ja testaa muutokset.',addBugButton)+filterToolbar('bugs');
   }else if(state.view==='schedule'){
-    content=pageHeader('Aikataulu','Tehtävät järjestettynä määräajan mukaan.',addTaskButton)+filterToolbar('schedule');
+    content=pageHeader('Aikataulu','Tehtävät ja bugit järjestettynä määräajan mukaan.',addTaskButton)+filterToolbar('schedule');
   }else if(state.view==='activity'){
     content=pageHeader('Tapahtumaloki','Tiimin tekemiset ja tehtävien muutokset.')+
       '<form id="activityForm" class="activity-compose"><label>Uusi merkintä<input name="details" maxlength="2000" placeholder="Esim. korjasi ajoneuvojen virheet" required></label><button class="primary-button" type="submit">Lisää merkintä</button></form>'+filterToolbar('activity');
@@ -94,6 +98,7 @@ function renderView(){
 function filteredTasks(archived=false){
   const q=state.search.trim().toLowerCase();
   return state.tasks.filter(t=>Boolean(t.archived_at)===archived)
+    .filter(t=>state.view==='board'?t.kind!=='bug':state.view==='bugs'?t.kind==='bug':true)
     .filter(t=>!state.person||t.assignee_id===state.person)
     .filter(t=>!state.status||t.status===state.status)
     .filter(t=>!q||[t.title,t.description,t.assignee||''].join(' ').toLowerCase().includes(q));
@@ -116,16 +121,18 @@ function taskCard(task){
 function empty(title,body){return '<div class="empty-state"><strong>'+esc(title)+'</strong><p>'+esc(body)+'</p></div>';}
 function renderResults(){
   const target=$('results');if(!target||!state.user)return;
-  if(state.view==='board'){
+  if(state.view==='board'||state.view==='bugs'){
     const tasks=filteredTasks();
-    target.innerHTML='<div class="board-scroll"><div class="board">'+statuses.map(([key,label])=>{
+    const isBug=state.view==='bugs';
+    const lanes=isBug?bugStatuses:statuses;
+    target.innerHTML='<div class="board-scroll"><div class="board">'+lanes.map(([key,label])=>{
       const list=tasks.filter(t=>t.status===key);
-      return '<section class="lane" data-lane="'+key+'"><header class="lane-header"><span class="status-dot '+key+'"></span><h2>'+esc(label)+'</h2><span class="lane-count">'+list.length+'</span></header><div class="lane-cards">'+(list.length?list.map(taskCard).join(''):'<div class="lane-empty">Ei tehtäviä</div>')+'</div><button class="lane-add" data-action="new-task" data-status="'+key+'">+ Lisää tehtävä</button></section>';
+      return '<section class="lane" data-lane="'+key+'"><header class="lane-header"><span class="status-dot '+key+'"></span><h2>'+esc(label)+'</h2><span class="lane-count">'+list.length+'</span></header><div class="lane-cards">'+(list.length?list.map(taskCard).join(''):'<div class="lane-empty">'+(isBug?'Ei bugeja':'Ei tehtäviä')+'</div>')+'</div><button class="lane-add" data-action="new-task" data-status="'+key+'" data-kind="'+(isBug?'bug':'task')+'">+ '+(isBug?'Lisää bugi':'Lisää tehtävä')+'</button></section>';
     }).join('')+'</div></div>';
-    setCount(tasks.length+' tehtävää');
+    setCount(tasks.length+(isBug?' bugia':' tehtävää'));
   }else if(state.view==='schedule'||state.view==='archive'){
     const tasks=filteredTasks(state.view==='archive').sort((a,b)=>(a.due_date||'9999-99-99').localeCompare(b.due_date||'9999-99-99')||a.title.localeCompare(b.title));
-    target.innerHTML='<div class="table-panel">'+(tasks.length?'<table class="table"><thead><tr><th>Tehtävä</th><th>Tila</th><th>Vastuuhenkilö</th><th>Prioriteetti</th><th>Määräaika</th></tr></thead><tbody>'+tasks.map(t=>'<tr data-task="'+esc(t.id)+'" tabindex="0"><td class="table-title">'+esc(t.title)+'</td><td><span class="table-status"><span class="status-dot '+esc(t.status)+'"></span>'+esc(statusName(t.status))+'</span></td><td>'+assignee(t)+'</td><td>'+priorityTag(t)+'</td><td>'+due(t)+'</td></tr>').join('')+'</tbody></table>':empty(state.view==='archive'?'Arkisto on tyhjä':'Ei tehtäviä','Tehtävät tulevat näkyviin tähän.'))+'</div>';
+    target.innerHTML='<div class="table-panel">'+(tasks.length?'<table class="table"><thead><tr><th>Tehtävä</th><th>Tila</th><th>Vastuuhenkilö</th><th>Prioriteetti</th><th>Määräaika</th></tr></thead><tbody>'+tasks.map(t=>'<tr data-task="'+esc(t.id)+'" tabindex="0"><td class="table-title">'+esc(t.title)+(t.kind==='bug'?' <span class="priority urgent">Bugi</span>':'')+'</td><td><span class="table-status"><span class="status-dot '+esc(t.status)+'"></span>'+esc(statusName(t.status,t.kind))+'</span></td><td>'+assignee(t)+'</td><td>'+priorityTag(t)+'</td><td>'+due(t)+'</td></tr>').join('')+'</tbody></table>':empty(state.view==='archive'?'Arkisto on tyhjä':'Ei tehtäviä','Tehtävät tulevat näkyviin tähän.'))+'</div>';
     setCount(tasks.length+' tehtävää');
   }else if(state.view==='activity'){
     const q=state.search.trim().toLowerCase();
@@ -141,26 +148,28 @@ function showDialog(title,body){
   $('dialogContent').innerHTML='<div class="dialog-header"><h2>'+esc(title)+'</h2><button class="icon-button" data-action="close-dialog" aria-label="Sulje">×</button></div><div class="dialog-body">'+body+'</div>';
   if(!$('dialog').open)$('dialog').showModal();else $('dialog').scrollTop=0;
 }
-function openTask(id=null,defaultStatus='planned'){
+function openTask(id=null,defaultStatus='planned',defaultKind=state.view==='bugs'?'bug':'task'){
   const task=id?state.tasks.find(t=>t.id===id):null;
   if(id&&!task){notify('Tehtävää ei löytynyt.',true);return;}
   const archived=Boolean(task?.archived_at);
-  const title=task?'Muokkaa tehtävää':'Uusi tehtävä';
+  const kind=task?.kind||defaultKind;
+  const isBug=kind==='bug';
+  const title=task?(isBug?'Muokkaa bugia':'Muokkaa tehtävää'):(isBug?'Uusi bugiraportti':'Uusi tehtävä');
   const members=state.members.filter(m=>m.active||m.id===task?.assignee_id);
   const assigneeOptions=option('','Ei vastuuhenkilöä',task?.assignee_id||'')+members.map(m=>option(m.id,m.username,task?.assignee_id)).join('');
   const inactive=archived?' disabled':'';
   const comments=task?state.comments.filter(c=>c.task_id===task.id):[];
-  let form='<form id="taskForm" class="form-stack" data-id="'+esc(task?.id||'')+'">'+
-    '<label>Tehtävän nimi<input name="title" maxlength="120" required autofocus value="'+esc(task?.title||'')+'" placeholder="Kirjoita tehtävän nimi"'+inactive+'></label>'+
-    '<label>Kuvaus<textarea name="description" maxlength="8000" placeholder="Mitä tehtävään kuuluu?"'+inactive+'>'+esc(task?.description||'')+'</textarea></label>'+
-    '<div class="form-grid"><label>Tila<select name="status"'+inactive+'>'+statuses.map(([v,l])=>option(v,l,task?.status||defaultStatus)).join('')+'</select></label>'+
+  let form='<form id="taskForm" class="form-stack" data-id="'+esc(task?.id||'')+'"><input type="hidden" name="kind" value="'+esc(kind)+'">'+
+    '<label>'+(isBug?'Bugin otsikko':'Tehtävän nimi')+'<input name="title" maxlength="120" required autofocus value="'+esc(task?.title||'')+'" placeholder="'+(isBug?'Tiivistä virhe':'Kirjoita tehtävän nimi')+'"'+inactive+'></label>'+
+    '<label>Kuvaus<textarea name="description" maxlength="8000" placeholder="'+(isBug?'Mitä tapahtui, missä ja miten virhe toistetaan?':'Mitä tehtävään kuuluu?')+'"'+inactive+'>'+esc(task?.description||'')+'</textarea></label>'+
+    '<div class="form-grid"><label>Tila<select name="status"'+inactive+'>'+(isBug?bugStatuses:statuses).map(([v,l])=>option(v,l,task?.status||defaultStatus)).join('')+'</select></label>'+
     '<label>Prioriteetti<select name="priority"'+inactive+'>'+priorities.map(([v,l])=>option(v,l,task?.priority||'normal')).join('')+'</select></label>'+
     '<label>Vastuuhenkilö<select name="assignee_id"'+inactive+'>'+assigneeOptions+'</select></label>'+
     '<label>Määräaika<input name="due_date" type="date" value="'+esc(task?.due_date||'')+'"'+inactive+'></label></div>'+
     '<div class="form-error" id="taskError" role="alert"></div><div class="dialog-actions">'+
-    (task?'<button type="button" class="'+(archived?'secondary-button':'danger-button')+'" data-action="archive-task" data-id="'+esc(task.id)+'" data-archived="'+String(archived)+'">'+(archived?'Palauta tehtävä':'Arkistoi')+'</button>':'')+
+    (task?'<button type="button" class="'+(archived?'secondary-button':'danger-button')+'" data-action="archive-task" data-id="'+esc(task.id)+'" data-archived="'+String(archived)+'">'+(archived?(isBug?'Palauta bugi':'Palauta tehtävä'):'Arkistoi')+'</button>':'')+
     '<button class="secondary-button" type="button" data-action="close-dialog">Sulje</button>'+
-    (archived?'':'<button class="primary-button" type="submit">'+(task?'Tallenna muutokset':'Luo tehtävä')+'</button>')+'</div></form>';
+    (archived?'':'<button class="primary-button" type="submit">'+(task?'Tallenna muutokset':isBug?'Ilmoita bugi':'Luo tehtävä')+'</button>')+'</div></form>';
   if(task){
     form+='<div class="section-divider"></div><h3 class="section-title">Kommentit ('+comments.length+')</h3><div class="comment-list">'+
       (comments.length?comments.map(c=>'<div class="comment">'+avatar(c.author)+'<div><div class="comment-head"><strong>'+esc(c.author)+'</strong><time>'+esc(dateTime(c.created_at))+'</time></div><p>'+esc(c.body)+'</p></div></div>').join(''):'<p class="subtle-text">Ei vielä kommentteja.</p>')+'</div>'+
@@ -197,7 +206,7 @@ document.addEventListener('submit',async e=>{
     await submitForm(form,async()=>{
       const id=form.dataset.id;
       await api(id?'/api/tasks/'+id:'/api/tasks',id?'PATCH':'POST',data);
-      $('dialog').close();await refresh();notify(id?'Muutokset tallennettu.':'Tehtävä luotu.');
+      $('dialog').close();await refresh();notify(id?'Muutokset tallennettu.':data.kind==='bug'?'Bugi ilmoitettu.':'Tehtävä luotu.');
     },'taskError');
   }else if(form.id==='commentForm'){
     await submitForm(form,async()=>{
@@ -219,7 +228,7 @@ document.addEventListener('click',async e=>{
   if(el.id==='logoutButton'){try{await api('/api/logout','POST',{});showLogin();}catch(err){notify(err.message,true);}return;}
   const {action,id}=el.dataset;
   if(action){
-    if(action==='new-task'){openTask(null,el.dataset.status||'planned');return;}
+    if(action==='new-task'){openTask(null,el.dataset.status||'planned',el.dataset.kind||'task');return;}
     if(action==='close-dialog'){$('dialog').close();return;}
     if(action==='new-member'){openMember();return;}
     if(action==='archive-task'){
@@ -263,7 +272,7 @@ document.addEventListener('drop',async e=>{
   e.preventDefault();const id=state.drag;const status=lane.dataset.lane;state.drag=null;
   document.querySelectorAll('.lane').forEach(l=>l.classList.remove('drag-over'));
   const task=state.tasks.find(t=>t.id===id);if(!task||task.status===status)return;
-  try{await api('/api/tasks/'+id,'PATCH',{status});await refresh();notify('Tehtävä siirretty: '+statusName(status));}catch(err){notify(err.message,true);renderResults();}
+  try{await api('/api/tasks/'+id,'PATCH',{status});await refresh();notify((task.kind==='bug'?'Bugi':'Tehtävä')+' siirretty: '+statusName(status,task.kind));}catch(err){notify(err.message,true);renderResults();}
 });
 $('dialog').addEventListener('click',e=>{if(e.target===$('dialog'))$('dialog').close();});
 setInterval(()=>{if(state.user&&!$('dialog').open&&!document.hidden&&!state.drag)refresh().catch(()=>{});},20000);

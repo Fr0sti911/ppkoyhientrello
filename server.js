@@ -13,6 +13,7 @@ if (!url) throw new Error('DATABASE_URL is required');
 const db = new Pool({ connectionString: url, max: 10 });
 const statuses = ['planned','doing','testing','done'];
 const statusNames = {planned:'Suunnitteilla',doing:'Työn alla',testing:'Testauksessa',done:'Valmiit'};
+const bugStatusNames = {planned:'Ilmoitettu',doing:'Korjauksessa',testing:'Testauksessa',done:'Korjattu'};
 const priorities = ['low','normal','high','urgent'];
 const cookieName = 'pp_board_session';
 const sessionDays = 14;
@@ -42,6 +43,7 @@ async function initialize() {
     'CREATE TABLE IF NOT EXISTS users (id uuid PRIMARY KEY, username text UNIQUE NOT NULL, password_hash text NOT NULL, role text NOT NULL CHECK (role IN (\'admin\',\'member\')), active boolean NOT NULL DEFAULT true, created_at timestamptz NOT NULL DEFAULT now());' +
     'CREATE TABLE IF NOT EXISTS sessions (token_hash text PRIMARY KEY, user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at timestamptz NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS tasks (id uuid PRIMARY KEY, title text NOT NULL, description text NOT NULL DEFAULT \'\', status text NOT NULL CHECK (status IN (\'planned\',\'doing\',\'testing\',\'done\')), priority text NOT NULL CHECK (priority IN (\'low\',\'normal\',\'high\',\'urgent\')), assignee_id uuid REFERENCES users(id), due_date date, created_by uuid NOT NULL REFERENCES users(id), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), archived_at timestamptz);' +
+    'ALTER TABLE tasks ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT \'task\' CHECK (kind IN (\'task\',\'bug\'));' +
     'CREATE TABLE IF NOT EXISTS activity (id uuid PRIMARY KEY, actor_id uuid NOT NULL REFERENCES users(id), task_id uuid REFERENCES tasks(id), action text NOT NULL, details text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());' +
     'CREATE TABLE IF NOT EXISTS comments (id uuid PRIMARY KEY, task_id uuid NOT NULL REFERENCES tasks(id), author_id uuid NOT NULL REFERENCES users(id), body text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());' +
     'CREATE INDEX IF NOT EXISTS activity_created_idx ON activity(created_at DESC); CREATE INDEX IF NOT EXISTS comments_task_idx ON comments(task_id, created_at); CREATE INDEX IF NOT EXISTS sessions_exp_idx ON sessions(expires_at);'
@@ -150,6 +152,9 @@ app.get('/api/board',wrap(async(req,res)=>{
 }));
 
 function normalizeTask(input, base={}) {
+  const kind = base.kind || input.kind || 'task';
+  if(!['task','bug'].includes(kind)) throw httpError(400,'Virheellinen tehtävätyyppi.');
+  if(base.kind && input.kind!==undefined && input.kind!==base.kind) throw httpError(400,'Tehtävätyyppiä ei voi vaihtaa.');
   const title = input.title===undefined ? base.title : text(input.title,120);
   const description = input.description===undefined ? base.description || '' : text(input.description,8000);
   const status = input.status===undefined ? base.status || 'planned' : input.status;
@@ -164,7 +169,7 @@ function normalizeTask(input, base={}) {
     const d=new Date(due_date+'T00:00:00Z');
     if(!Number.isFinite(d.getTime())||d.toISOString().slice(0,10)!==due_date) throw httpError(400,'Virheellinen määräaika.');
   }
-  return {title,description,status,priority,assignee_id,due_date};
+  return {title,description,status,priority,assignee_id,due_date,kind};
 }
 async function validateAssignee(client, assignee, previous=null) {
   if(!assignee || assignee===previous) return;
@@ -176,8 +181,8 @@ app.post('/api/tasks',wrap(async(req,res)=>{
   const id=randomUUID();
   await transaction(async(client)=>{
     await validateAssignee(client,data.assignee_id);
-    await client.query('INSERT INTO tasks (id,title,description,status,priority,assignee_id,due_date,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',[id,data.title,data.description,data.status,data.priority,data.assignee_id,data.due_date,req.user.id]);
-    await log(client,req.user.id,'created','Loi tehtävän "'+data.title+'"',id);
+    await client.query('INSERT INTO tasks (id,title,description,status,priority,assignee_id,due_date,created_by,kind) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',[id,data.title,data.description,data.status,data.priority,data.assignee_id,data.due_date,req.user.id,data.kind]);
+    await log(client,req.user.id,'created',(data.kind==='bug'?'Ilmoitti bugin "':'Loi tehtävän "')+data.title+'"',id);
   });
   res.status(201).json({id});
 }));
@@ -190,7 +195,7 @@ app.patch('/api/tasks/:id',wrap(async(req,res)=>{
     const data=normalizeTask(req.body||{},old);
     await validateAssignee(client,data.assignee_id,old.assignee_id);
     const changes=[];
-    if(data.status!==old.status) changes.push('siirsi tehtävän tilaan '+statusNames[data.status]);
+    if(data.status!==old.status) changes.push('siirsi '+(old.kind==='bug'?'bugin':'tehtävän')+' tilaan '+(old.kind==='bug'?bugStatusNames:statusNames)[data.status]);
     if(data.title!==old.title) changes.push('muutti tehtävän nimeä');
     if(data.description!==old.description) changes.push('muokkasi kuvausta');
     if(data.priority!==old.priority) changes.push('muutti prioriteettia');
@@ -209,11 +214,11 @@ app.post('/api/tasks/:id/archive',wrap(async(req,res)=>{
   if(!idValid(req.params.id)) throw httpError(404,'Tehtävää ei löytynyt.');
   const archived = req.body?.archived!==false;
   await transaction(async(client)=>{
-    const found=await client.query('SELECT id,title,archived_at FROM tasks WHERE id=$1 FOR UPDATE',[req.params.id]);
+    const found=await client.query('SELECT id,title,archived_at,kind FROM tasks WHERE id=$1 FOR UPDATE',[req.params.id]);
     const task=found.rows[0];if(!task) throw httpError(404,'Tehtävää ei löytynyt.');
     if(Boolean(task.archived_at)===archived) return;
     await client.query('UPDATE tasks SET archived_at=CASE WHEN $2 THEN now() ELSE NULL END,updated_at=now() WHERE id=$1',[task.id,archived]);
-    await log(client,req.user.id,archived?'archived':'restored',archived?'Arkistoi tehtävän':'Palautti tehtävän',task.id);
+    await log(client,req.user.id,archived?'archived':'restored',(archived?'Arkistoi ':'Palautti ')+(task.kind==='bug'?'bugin':'tehtävän'),task.id);
   });
   res.json({ok:true});
 }));
