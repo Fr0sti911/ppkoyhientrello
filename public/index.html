@@ -14,6 +14,9 @@
       <div class="brand-mark">PP</div>
       <h1>Työtaulu</h1>
       <p>Kirjaudu työtilaasi.</p>
+      <a id="discordLogin" class="discord-button" href="/auth/discord/start" hidden>Kirjaudu Discordilla</a>
+      <div id="loginNotice" class="login-notice" role="status"></div>
+      <button id="adminLoginToggle" type="button" class="text-button" hidden>Ylläpitäjän varakirjautuminen</button>
       <form id="loginForm" class="form-stack">
         <label>Käyttäjätunnus<input name="username" autocomplete="username" required autofocus maxlength="32"></label>
         <label>Salasana<input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>

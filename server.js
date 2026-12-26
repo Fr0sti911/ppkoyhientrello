@@ -17,6 +17,10 @@ const bugStatusNames = {planned:'Ilmoitettu',doing:'Korjauksessa',testing:'Testa
 const priorities = ['low','normal','high','urgent'];
 const cookieName = 'pp_board_session';
 const sessionDays = 14;
+const discordEnabled = Boolean(process.env.DISCORD_CLIENT_ID && process.env.DISCORD_CLIENT_SECRET);
+const discordRedirect = process.env.DISCORD_REDIRECT_URI || 'https://ppkoyhientrello-production.up.railway.app/auth/discord/callback';
+const oauthCookie = 'pp_discord_state';
+const secureCookie = process.env.NODE_ENV==='production';
 
 function hashPassword(password) {
   const salt = randomBytes(16).toString('hex');
@@ -50,6 +54,21 @@ async function initialize() {
     'CREATE INDEX IF NOT EXISTS release_notes_date_idx ON release_notes(published_on DESC, created_at DESC);' +
     'CREATE INDEX IF NOT EXISTS activity_created_idx ON activity(created_at DESC); CREATE INDEX IF NOT EXISTS comments_task_idx ON comments(task_id, created_at); CREATE INDEX IF NOT EXISTS sessions_exp_idx ON sessions(expires_at);'
   );
+  await db.query(`
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS discord_id text;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS discord_username text;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS discord_name text;
+    CREATE UNIQUE INDEX IF NOT EXISTS users_discord_id_unique ON users(discord_id) WHERE discord_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS discord_requests (
+      discord_id text PRIMARY KEY, discord_username text NOT NULL, discord_name text NOT NULL,
+      status text NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','denied','approved')),
+      requested_at timestamptz NOT NULL DEFAULT now(), decided_at timestamptz, decided_by uuid REFERENCES users(id)
+    );
+    CREATE TABLE IF NOT EXISTS discord_oauth_states (
+      state_hash text PRIMARY KEY, mode text NOT NULL CHECK(mode IN ('login','link')),
+      user_id uuid REFERENCES users(id) ON DELETE CASCADE, expires_at timestamptz NOT NULL
+    );
+  `);
   const { rows } = await db.query('SELECT count(*)::int AS n FROM users');
   if (rows[0].n === 0) {
     const username = (process.env.ADMIN_USERNAME || 'fr0sti').trim().toLowerCase();
@@ -79,13 +98,24 @@ function sessionToken(req) {
   const value = part?.slice(cookieName.length+1) || '';
   return /^[a-f0-9]{64}$/.test(value) ? value : null;
 }
+async function getSessionUser(req) {
+  const token=sessionToken(req);
+  if(!token)return null;
+  const q=await db.query('SELECT u.id,u.username,u.role,u.discord_id,u.discord_username,u.discord_name FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at>now() AND u.active=true',[digestToken(token)]);
+  const user=q.rows[0];
+  return user&&(!discordEnabled||user.role==='admin'||user.discord_id)?user:null;
+}
 async function auth(req,res,next) {
-  const token = sessionToken(req);
-  if (!token) return res.status(401).json({error:'Kirjaudu sisään.'});
-  const result = await db.query('SELECT u.id,u.username,u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at>now() AND u.active=true',[digestToken(token)]);
-  if (!result.rows.length) return res.status(401).json({error:'Kirjaudu sisään.'});
-  req.user = result.rows[0];
+  req.user=await getSessionUser(req);
+  if(!req.user)return res.status(401).json({error:'Kirjaudu sisään.'});
   next();
+}
+async function issueSession(req,res,userId) {
+  const token=randomBytes(32).toString('hex');
+  const previous=sessionToken(req);
+  if(previous)await db.query('DELETE FROM sessions WHERE token_hash=$1',[digestToken(previous)]);
+  await db.query("INSERT INTO sessions (token_hash,user_id,expires_at) VALUES ($1,$2,now()+($3::int * interval '1 day'))",[digestToken(token),userId,sessionDays]);
+  res.cookie(cookieName,token,{httpOnly:true,secure:secureCookie,sameSite:'lax',path:'/',maxAge:sessionDays*86400000});
 }
 function admin(req,res,next) {
   if(req.user.role!=='admin') return res.status(403).json({error:'Vain ylläpitäjälle.'});
@@ -110,6 +140,70 @@ app.use((req,res,next)=>{
 app.use(express.json({limit:'80kb'}));
 app.use('/api', (req,res,next)=>{res.setHeader('Cache-Control','no-store');next();});
 app.get('/health',(req,res)=>res.status(200).send('ok'));
+app.get('/api/auth-config',(req,res)=>res.json({discordEnabled}));
+
+const oauthCookieOptions={httpOnly:true,secure:secureCookie,sameSite:'lax',path:'/auth/discord'};
+const oauthResult=(res,status)=>res.redirect('/?auth='+status);
+const discordIdValid=id=>typeof id==='string'&&/^\d{17,20}$/.test(id);
+function readOAuthCookie(req){
+  return (req.headers.cookie||'').split(';').map(v=>v.trim()).find(v=>v.startsWith(oauthCookie+'='))?.slice(oauthCookie.length+1)||'';
+}
+app.get('/auth/discord/start',wrap(async(req,res)=>{
+  res.setHeader('Cache-Control','no-store');
+  if(!discordEnabled)return oauthResult(res,'unavailable');
+  const mode=req.query.mode==='link'?'link':'login';
+  const user=mode==='link'?await getSessionUser(req):null;
+  if(mode==='link'&&(!user||user.discord_id))return oauthResult(res,'link_error');
+  const state=randomBytes(32).toString('hex');
+  await db.query('DELETE FROM discord_oauth_states WHERE expires_at<now()');
+  await db.query("INSERT INTO discord_oauth_states(state_hash,mode,user_id,expires_at) VALUES($1,$2,$3,now()+interval '10 minutes')",[digestToken(state),mode,user?.id||null]);
+  res.cookie(oauthCookie,state,{...oauthCookieOptions,maxAge:600000});
+  const qs=new URLSearchParams({client_id:process.env.DISCORD_CLIENT_ID,redirect_uri:discordRedirect,response_type:'code',scope:'identify',state});
+  res.redirect('https://discord.com/oauth2/authorize?'+qs.toString());
+}));
+app.get('/auth/discord/callback',wrap(async(req,res)=>{
+  res.setHeader('Cache-Control','no-store');
+  res.clearCookie(oauthCookie,oauthCookieOptions);
+  const state=req.query.state, code=req.query.code, cookie=readOAuthCookie(req);
+  if(!discordEnabled||typeof state!=='string'||! /^[a-f0-9]{64}$/.test(state)||cookie!==state)return oauthResult(res,'error');
+  const st=(await db.query('DELETE FROM discord_oauth_states WHERE state_hash=$1 AND expires_at>now() RETURNING mode,user_id',[digestToken(state)])).rows[0];
+  if(!st||typeof code!=='string'||!code||code.length>2048)return oauthResult(res,'error');
+  try{
+    const tokenRes=await fetch('https://discord.com/api/v10/oauth2/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({client_id:process.env.DISCORD_CLIENT_ID,client_secret:process.env.DISCORD_CLIENT_SECRET,grant_type:'authorization_code',code,redirect_uri:discordRedirect}),signal:AbortSignal.timeout(15000)});
+    if(!tokenRes.ok)return oauthResult(res,'error');
+    const token=await tokenRes.json();
+    if(typeof token.access_token!=='string')return oauthResult(res,'error');
+    const identityRes=await fetch('https://discord.com/api/v10/users/@me',{headers:{Authorization:'Bearer '+token.access_token},signal:AbortSignal.timeout(15000)});
+    if(!identityRes.ok)return oauthResult(res,'error');
+    const identity=await identityRes.json();
+    if(!discordIdValid(identity.id)||!text(identity.username,80))return oauthResult(res,'error');
+    const username=text(identity.username,80), name=text(identity.global_name,80)||username;
+    if(st.mode==='link'){
+      const current=await getSessionUser(req);
+      if(!current||current.id!==st.user_id)return oauthResult(res,'link_error');
+      const linked=await transaction(async(client)=>{
+        const result=await client.query('UPDATE users SET discord_id=$2,discord_username=$3,discord_name=$4 WHERE id=$1 AND active=true AND discord_id IS NULL RETURNING id',[current.id,identity.id,username,name]);
+        if(!result.rowCount)return false;
+        await client.query("UPDATE discord_requests SET status='approved',decided_at=now(),decided_by=$2 WHERE discord_id=$1",[identity.id,current.id]);
+        await log(client,current.id,'member','Yhdisti Discord-tunnuksensa.');
+        return true;
+      });
+      return oauthResult(res,linked?'linked':'link_error');
+    }
+    const existing=(await db.query('SELECT id,active FROM users WHERE discord_id=$1',[identity.id])).rows[0];
+    if(existing){
+      if(!existing.active)return oauthResult(res,'denied');
+      await db.query('UPDATE users SET discord_username=$2,discord_name=$3 WHERE id=$1',[existing.id,username,name]);
+      await issueSession(req,res,existing.id);
+      return oauthResult(res,'signed_in');
+    }
+    const request=(await db.query("INSERT INTO discord_requests(discord_id,discord_username,discord_name) VALUES($1,$2,$3) ON CONFLICT(discord_id) DO UPDATE SET discord_username=EXCLUDED.discord_username,discord_name=EXCLUDED.discord_name RETURNING status",[identity.id,username,name])).rows[0];
+    return oauthResult(res,request.status==='denied'?'denied':'pending');
+  }catch(error){
+    console.error('Discord authorization failed:',error.code||error.name);
+    return oauthResult(res,st.mode==='link'?'link_error':'error');
+  }
+}));
 
 const loginAttempts = new Map();
 const dummyHash=hashPassword('not-a-real-password');
@@ -124,15 +218,13 @@ app.post('/api/login',wrap(async(req,res)=>{
   if(attempt.count>=15) throw httpError(429,'Liikaa kirjautumisyrityksiä. Yritä myöhemmin.');
   attempt.count++;
   if(!usernameValid(username)||typeof password!=='string'||password.length>256) throw httpError(400,'Virheellinen tunnus tai salasana.');
-  const result=await db.query('SELECT id,username,password_hash,role,active FROM users WHERE username=$1',[username]);
+  const result=await db.query('SELECT id,username,password_hash,role,active,discord_id,discord_username,discord_name FROM users WHERE username=$1',[username]);
   const user=result.rows[0];
   const valid=verifyPassword(password,user?.password_hash||dummyHash);
-  if(!user?.active||!valid) throw httpError(401,'Virheellinen tunnus tai salasana.');
+  if(!user?.active||!valid||(discordEnabled&&user.role!=='admin')) throw httpError(401,'Virheellinen tunnus tai salasana.');
   loginAttempts.delete(key);
-  const token = randomBytes(32).toString('hex');
-  await db.query('INSERT INTO sessions (token_hash,user_id,expires_at) VALUES ($1,$2,now()+($3::int * interval \'1 day\'))',[digestToken(token),user.id,sessionDays]);
-  res.cookie(cookieName,token,{httpOnly:true,secure:process.env.NODE_ENV==='production',sameSite:'lax',path:'/',maxAge:sessionDays*86400000});
-  res.json({user:{id:user.id,username:user.username,role:user.role}});
+  await issueSession(req,res,user.id);
+  res.json({user:{id:user.id,username:user.username,role:user.role,discord_id:user.discord_id,discord_username:user.discord_username,discord_name:user.discord_name}});
 }));
 app.post('/api/logout',wrap(async(req,res)=>{
   const token=sessionToken(req);
@@ -144,14 +236,15 @@ app.use('/api',wrap(auth));
 app.get('/api/me',(req,res)=>res.json({user:req.user}));
 
 app.get('/api/board',wrap(async(req,res)=>{
-  const [tasks,members,activity,comments,updates]=await Promise.all([
+  const [tasks,members,activity,comments,updates,requests]=await Promise.all([
     db.query('SELECT t.*,t.due_date::text AS due_date,u.username AS assignee,c.username AS creator FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id JOIN users c ON c.id=t.created_by ORDER BY t.created_at DESC'),
-    db.query('SELECT id,username,role,active FROM users ORDER BY username'),
+    db.query('SELECT id,username,role,active,discord_id,discord_username,discord_name FROM users ORDER BY username'),
     db.query('SELECT a.*,u.username AS actor,t.title AS task_title FROM activity a JOIN users u ON u.id=a.actor_id LEFT JOIN tasks t ON t.id=a.task_id ORDER BY a.created_at DESC LIMIT 500'),
     db.query('SELECT c.*,u.username AS author FROM comments c JOIN users u ON u.id=c.author_id ORDER BY c.created_at ASC'),
-    db.query('SELECT n.*,n.published_on::text AS published_on,u.username AS author FROM release_notes n JOIN users u ON u.id=n.author_id ORDER BY n.published_on DESC,n.created_at DESC')
+    db.query('SELECT n.*,n.published_on::text AS published_on,u.username AS author FROM release_notes n JOIN users u ON u.id=n.author_id ORDER BY n.published_on DESC,n.created_at DESC'),
+    req.user.role==='admin'?db.query("SELECT discord_id,discord_username,discord_name,status,requested_at FROM discord_requests WHERE status<>'approved' ORDER BY requested_at DESC"):Promise.resolve({rows:[]})
   ]);
-  res.json({tasks:tasks.rows,members:members.rows,activity:activity.rows,comments:comments.rows,updates:updates.rows});
+  res.json({tasks:tasks.rows,members:members.rows,activity:activity.rows,comments:comments.rows,updates:updates.rows,requests:requests.rows});
 }));
 
 function normalizeTask(input, base={}) {
@@ -281,7 +374,37 @@ app.patch('/api/updates/:id',wrap(async(req,res)=>{
   res.json({ok:true});
 }));
 
+app.post('/api/discord-requests/:id',admin,wrap(async(req,res)=>{
+  const discordId=req.params.id, action=req.body?.action, memberId=req.body?.member_id||null;
+  if(!discordIdValid(discordId)||!['approve','deny'].includes(action)||(memberId&&!idValid(memberId)))throw httpError(400,'Virheellinen pyyntö.');
+  await transaction(async(client)=>{
+    const request=(await client.query('SELECT * FROM discord_requests WHERE discord_id=$1 FOR UPDATE',[discordId])).rows[0];
+    if(!request||request.status==='approved')throw httpError(404,'Pyyntöä ei löytynyt.');
+    if(action==='deny'){
+      await client.query("UPDATE discord_requests SET status='denied',decided_at=now(),decided_by=$2 WHERE discord_id=$1",[discordId,req.user.id]);
+      await log(client,req.user.id,'member','Hylkäsi Discord-käyttöpyynnön: '+request.discord_username);
+      return;
+    }
+    if(memberId){
+      const linked=await client.query("UPDATE users SET discord_id=$2,discord_username=$3,discord_name=$4 WHERE id=$1 AND active=true AND role='member' AND discord_id IS NULL RETURNING id",[memberId,discordId,request.discord_username,request.discord_name]);
+      if(!linked.rowCount)throw httpError(400,'Valittua tunnusta ei voi yhdistää.');
+    }else{
+      const base=request.discord_username.toLowerCase().replace(/[^a-z0-9._-]/g,'').slice(0,22)||'discord';
+      let created=false;
+      for(let i=0;i<5&&!created;i++){
+        const username=i===0&&usernameValid(base)?base:base+'-'+randomBytes(4).toString('hex');
+        const result=await client.query("INSERT INTO users(id,username,password_hash,role,discord_id,discord_username,discord_name) VALUES($1,$2,$3,'member',$4,$5,$6) ON CONFLICT(username) DO NOTHING RETURNING id",[randomUUID(),username,hashPassword(randomBytes(32).toString('hex')),discordId,request.discord_username,request.discord_name]);
+        created=Boolean(result.rowCount);
+      }
+      if(!created)throw httpError(409,'Käyttäjätunnuksen luonti epäonnistui.');
+    }
+    await client.query("UPDATE discord_requests SET status='approved',decided_at=now(),decided_by=$2 WHERE discord_id=$1",[discordId,req.user.id]);
+    await log(client,req.user.id,'member','Hyväksyi Discord-käyttöpyynnön: '+request.discord_username);
+  });
+  res.json({ok:true});
+}));
 app.post('/api/members',admin,wrap(async(req,res)=>{
+  if(discordEnabled)throw httpError(400,'Uudet jäsenet kirjautuvat Discordilla ja odottavat hyväksyntää.');
   const username=text(req.body?.username,32).toLowerCase();
   const password=req.body?.password;
   if(!usernameValid(username)||!validPassword(password)) throw httpError(400,'Käyttäjätunnus 2–32 merkkiä, salasana vähintään 12 merkkiä.');
@@ -306,6 +429,7 @@ app.patch('/api/members/:id',admin,wrap(async(req,res)=>{
   res.json({ok:true});
 }));
 app.post('/api/password',wrap(async(req,res)=>{
+  if(discordEnabled&&req.user.role!=='admin')throw httpError(403,'Kirjaudu Discordilla.');
   const current=req.body?.current, replacement=req.body?.replacement;
   if(typeof current!=='string'||current.length>256||!validPassword(replacement))throw httpError(400,'Uusi salasana vähintään 12 merkkiä.');
   const q=await db.query('SELECT password_hash FROM users WHERE id=$1',[req.user.id]);

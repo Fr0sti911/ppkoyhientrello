@@ -6,7 +6,7 @@ const priorities=[['low','Matala'],['normal','Normaali'],['high','Korkea'],['urg
 const names={board:'Tehtävätaulu',bugs:'Bugit',schedule:'Aikataulu',updates:'Päivitysloki',activity:'Tapahtumaloki',archive:'Arkisto',members:'Käyttäjät'};
 const statusName=(key,kind='task')=>(kind==='bug'?bugStatuses:statuses).find(x=>x[0]===key)?.[1]||key;
 const priorityName=key=>priorities.find(x=>x[0]===key)?.[1]||key;
-const state={user:null,view:'board',tasks:[],members:[],activity:[],comments:[],updates:[],search:'',person:'',status:'',drag:null};
+const state={user:null,view:'board',tasks:[],members:[],activity:[],comments:[],updates:[],requests:[],discordEnabled:false,search:'',person:'',status:'',drag:null};
 let toastTimer;
 const timeFormatter=new Intl.DateTimeFormat('fi-FI',{timeZone:'Europe/Helsinki',dateStyle:'short',timeStyle:'short'});
 const longToday=new Intl.DateTimeFormat('fi-FI',{timeZone:'Europe/Helsinki',weekday:'long',day:'numeric',month:'long',year:'numeric'});
@@ -31,11 +31,14 @@ function notify(message,error=false){
 function showLogin(){
   if($('dialog').open)$('dialog').close();
   state.user=null;
+  $('discordLogin').hidden=!state.discordEnabled;
+  $('adminLoginToggle').hidden=!state.discordEnabled;
+  $('loginForm').hidden=state.discordEnabled;
   $('boot').hidden=true;$('appShell').hidden=true;$('loginScreen').hidden=false;
 }
 function showApp(){
   $('boot').hidden=true;$('loginScreen').hidden=true;$('appShell').hidden=false;
-  $('profileName').textContent=state.user.username;
+  $('profileName').textContent=state.user.discord_name||state.user.username;
   $('profileRole').textContent=state.user.role==='admin'?'Ylläpitäjä':'Jäsen';
   $('profileAvatar').textContent=initials(state.user.username);
   $('profileAvatar').style.background=avatarColor(state.user.username);
@@ -52,9 +55,13 @@ async function refresh(render=true){
 }
 async function start(){
   try{
+    const config=await api('/api/auth-config');state.discordEnabled=config.discordEnabled;
     const data=await api('/api/me');state.user=data.user;
     await refresh(false);showApp();renderView();
-  }catch(error){showLogin();if(error.status!==401)$('loginError').textContent=error.message;}
+  }catch(error){showLogin();if(error.status!==401)$('loginNotice').textContent=error.message;}
+  const result=new URLSearchParams(location.search).get('auth');
+  const messages={pending:'Käyttöpyyntö lähetetty. Odota ylläpitäjän hyväksyntää ja kirjaudu sitten uudelleen.',denied:'Käyttöoikeutta ei ole myönnetty. Ota yhteyttä ylläpitäjään.',error:'Discord-kirjautuminen epäonnistui. Yritä uudelleen.',unavailable:'Discord-kirjautuminen ei ole vielä käytössä.',linked:'Discord-tunnuksesi yhdistettiin.',link_error:'Discord-tunnusta ei voitu yhdistää. Varmista, ettei se ole jo käytössä.'};
+  if(result){history.replaceState(null,'',location.pathname);if(messages[result]){if(state.user)notify(messages[result],result==='link_error'||result==='error');else $('loginNotice').textContent=messages[result];}}
 }
 function pageHeader(title,description,button=''){
   return '<div class="page-header"><div class="page-heading"><h1>'+esc(title)+'</h1><p>'+esc(description)+'</p></div>'+button+'</div>';
@@ -72,6 +79,7 @@ function setView(view){
   if(view==='members'&&state.user?.role!=='admin')return;
   state.view=view;state.search='';state.person='';state.status='';
   renderView();
+  if(view==='members')refresh().catch(error=>notify(error.message,true));
 }
 function renderView(){
   if(!state.user)return;
@@ -92,7 +100,7 @@ function renderView(){
   }else if(state.view==='archive'){
     content=pageHeader('Arkisto','Arkistoidut tehtävät voi palauttaa työtaululle.')+filterToolbar('archive');
   }else if(state.view==='members'){
-    content=pageHeader('Käyttäjät','Hallitse työtilan käyttäjätunnuksia.','<button class="primary-button" data-action="new-member">+ Uusi käyttäjä</button>');
+    content=pageHeader('Käyttäjät',state.discordEnabled?'Hyväksy Discord-käyttöpyynnöt ja hallitse jäseniä.':'Hallitse työtilan käyttäjätunnuksia.',state.discordEnabled?'':'<button class="primary-button" data-action="new-member">+ Uusi käyttäjä</button>');
   }
   $('mainView').innerHTML=content+'<div id="results"></div>';
   renderResults();
@@ -155,7 +163,7 @@ function renderResults(){
     target.innerHTML='<div class="activity-panel"><div class="activity-list">'+(rows.length?rows.map(a=>'<div class="activity-row">'+avatar(a.actor)+'<div class="activity-main"><p><strong>'+esc(a.actor)+'</strong> '+esc(a.details)+'</p>'+(a.task_id?'<button class="task-link" data-task="'+esc(a.task_id)+'">'+esc(a.task_title||'Tehtävä')+'</button>':'')+'</div><time datetime="'+esc(a.created_at)+'">'+esc(dateTime(a.created_at))+'</time></div>').join(''):empty('Ei tapahtumia','Tehtävien muutokset ja käsin lisätyt merkinnät näkyvät tässä.'))+'</div></div>';
     setCount(rows.length+' tapahtumaa');
   }else if(state.view==='members'){
-    target.innerHTML='<div class="table-panel"><table class="table"><thead><tr><th>Käyttäjä</th><th>Rooli</th><th>Tila</th><th>Toiminnot</th></tr></thead><tbody>'+state.members.map(member=>'<tr><td><span class="assignee">'+avatar(member.username)+'<span class="table-title">'+esc(member.username)+'</span></span></td><td>'+esc(member.role==='admin'?'Ylläpitäjä':'Jäsen')+'</td><td><span class="member-badge '+(member.active?'active':'')+'">'+(member.active?'Aktiivinen':'Suljettu')+'</span></td><td>'+(member.role==='member'?'<button class="secondary-button" data-action="toggle-member" data-id="'+esc(member.id)+'" data-active="'+String(member.active)+'">'+(member.active?'Sulje tunnus':'Aktivoi')+'</button>':'<span class="subtle-text">—</span>')+'</td></tr>').join('')+'</tbody></table></div>';
+    target.innerHTML=(state.discordEnabled?renderRequests():'')+'<div class="table-panel"><table class="table"><thead><tr><th>Käyttäjä</th><th>Rooli</th><th>Tila</th><th>Toiminnot</th></tr></thead><tbody>'+state.members.map(member=>'<tr><td><span class="assignee">'+avatar(member.username)+'<span class="table-title">'+esc(member.username)+(member.discord_username?' <small class="discord-name">@'+esc(member.discord_username)+'</small>':'')+'</span></span></td><td>'+esc(member.role==='admin'?'Ylläpitäjä':'Jäsen')+'</td><td><span class="member-badge '+(member.active?'active':'')+'">'+(member.active?'Aktiivinen':'Suljettu')+'</span></td><td>'+(member.role==='member'?'<button class="secondary-button" data-action="toggle-member" data-id="'+esc(member.id)+'" data-active="'+String(member.active)+'">'+(member.active?'Sulje tunnus':'Aktivoi')+'</button>':'<span class="subtle-text">—</span>')+'</td></tr>').join('')+'</tbody></table></div>';
   }
 }
 function setCount(value){const el=$('resultCount');if(el)el.textContent=value;}
@@ -198,11 +206,25 @@ function openUpdate(id=null){
   if(n&&n.author_id!==state.user.id&&state.user.role!=='admin'){notify('Et voi muokata tätä päivitystä.',true);return;}
   showDialog(n?'Muokkaa päivitystä':'Kirjaa päivitys','<form id="updateForm" class="form-stack" data-id="'+esc(n?.id||'')+'"><label>Kohde / resurssi<input name="resource" maxlength="120" required autofocus placeholder="Esim. nn_mechanic" value="'+esc(n?.resource||'')+'"></label><label>Mitä päivitettiin?<textarea name="details" maxlength="8000" required placeholder="Kerro mitä palvelimelle muutettiin...">'+esc(n?.details||'')+'</textarea></label><div class="form-grid"><label>Päivityspäivä<input name="published_on" type="date" required value="'+esc(n?.published_on||dateKey())+'"></label><label>Versio (valinnainen)<input name="version" maxlength="64" placeholder="Esim. 1.2.0" value="'+esc(n?.version||'')+'"></label></div><div id="updateError" class="form-error" role="alert"></div><div class="dialog-actions"><button type="button" class="secondary-button" data-action="close-dialog">Peruuta</button><button type="submit" class="primary-button">'+(n?'Tallenna muutokset':'Kirjaa päivitys')+'</button></div></form>');
 }
+function renderRequests(){
+  const pending=state.requests.filter(r=>r.status==='pending');
+  const denied=state.requests.filter(r=>r.status==='denied');
+  const rows=[...pending,...denied].map(r=>'<tr><td><span class="table-title">'+esc(r.discord_name)+'</span><small class="discord-name">@'+esc(r.discord_username)+' · '+esc(r.discord_id)+'</small></td><td>'+esc(dateTime(r.requested_at))+'</td><td><span class="member-badge '+(r.status==='pending'?'pending':'')+'">'+(r.status==='pending'?'Odottaa':'Hylätty')+'</span></td><td><div class="request-actions"><button class="primary-button" data-action="approve-discord" data-id="'+esc(r.discord_id)+'">Hyväksy</button>'+(r.status==='pending'?'<button class="secondary-button" data-action="deny-discord" data-id="'+esc(r.discord_id)+'">Hylkää</button>':'')+'</div></td></tr>').join('');
+  return '<section class="requests-section"><h2>Käyttöpyynnöt <span class="request-count">'+pending.length+'</span></h2>'+(rows?'<div class="table-panel"><table class="table"><thead><tr><th>Discord-käyttäjä</th><th>Saapunut</th><th>Tila</th><th>Toiminnot</th></tr></thead><tbody>'+rows+'</tbody></table></div>':'<div class="table-panel request-empty">Ei odottavia käyttöpyyntöjä.</div>')+'</section>';
+}
+function openApproval(id){
+  const r=state.requests.find(x=>x.discord_id===id);
+  if(!r)return;
+  const options=option('','Luo uusi jäsen','')+state.members.filter(m=>m.active&&m.role==='member'&&!m.discord_id).map(m=>option(m.id,'Yhdistä olemassa olevaan: '+m.username,'')).join('');
+  showDialog('Hyväksy käyttöpyyntö','<form id="approveForm" class="form-stack" data-id="'+esc(id)+'"><p><strong>'+esc(r.discord_name)+'</strong> (@'+esc(r.discord_username)+')</p><label>Jäsenyys<select name="member_id">'+options+'</select></label><p class="subtle-text">Hyväksynnän jälkeen käyttäjä pääsee kirjautumaan työtilaan Discordilla. Olemassa olevaan tunnukseen yhdistäminen säilyttää sen tehtävät.</p><div id="approveError" class="form-error"></div><div class="dialog-actions"><button type="button" class="secondary-button" data-action="close-dialog">Peruuta</button><button type="submit" class="primary-button">Hyväksy</button></div></form>');
+}
 function openMember(){
   showDialog('Uusi käyttäjä','<form id="memberForm" class="form-stack"><label>Käyttäjätunnus<input name="username" required minlength="2" maxlength="32" pattern="[A-Za-z0-9._-]{2,32}" autocomplete="off"></label><label>Väliaikainen salasana<input name="password" type="password" required minlength="12" maxlength="256" autocomplete="new-password"></label><p class="subtle-text">Jaa salasana käyttäjälle turvallisesti. Hän voi vaihtaa salasanansa kirjautumisen jälkeen.</p><div id="memberError" class="form-error"></div><div class="dialog-actions"><button type="button" data-action="close-dialog" class="secondary-button">Peruuta</button><button type="submit" class="primary-button">Luo käyttäjä</button></div></form>');
 }
 function openPassword(){
-  showDialog('Oma käyttäjätunnus','<form id="passwordForm" class="form-stack"><p><strong>'+esc(state.user.username)+'</strong></p><label>Nykyinen salasana<input name="current" type="password" required autocomplete="current-password"></label><label>Uusi salasana<input name="replacement" type="password" required minlength="12" maxlength="256" autocomplete="new-password"></label><div id="passwordError" class="form-error"></div><div class="dialog-actions"><button class="secondary-button" data-action="close-dialog" type="button">Peruuta</button><button class="primary-button" type="submit">Vaihda salasana</button></div></form>');
+  const identity=state.discordEnabled?'<div class="discord-account"><strong>Discord</strong>'+(state.user.discord_id?'<p>Yhdistetty: @'+esc(state.user.discord_username)+'</p>':'<p>Yhdistä oma Discord-tunnuksesi nykyiseen käyttäjätunnukseesi.</p><a class="discord-button" href="/auth/discord/start?mode=link">Yhdistä Discord</a>')+'</div>':'';
+  const passwordForm=(!state.discordEnabled||state.user.role==='admin')?'<form id="passwordForm" class="form-stack"><label>Nykyinen salasana<input name="current" type="password" required autocomplete="current-password"></label><label>Uusi salasana<input name="replacement" type="password" required minlength="12" maxlength="256" autocomplete="new-password"></label><div id="passwordError" class="form-error"></div><div class="dialog-actions"><button class="secondary-button" data-action="close-dialog" type="button">Peruuta</button><button class="primary-button" type="submit">Vaihda salasana</button></div></form>':'';
+  showDialog('Oma käyttäjätunnus','<p><strong>'+esc(state.user.username)+'</strong></p>'+identity+passwordForm);
 }
 const formData=form=>Object.fromEntries(new FormData(form).entries());
 async function submitForm(form,action,errorId=null){
@@ -241,6 +263,8 @@ document.addEventListener('submit',async e=>{
     },'updateError');
   }else if(form.id==='activityForm'){
     await submitForm(form,async()=>{await api('/api/activity','POST',data);form.reset();await refresh();notify('Merkintä lisätty.');});
+  }else if(form.id==='approveForm'){
+    await submitForm(form,async()=>{await api('/api/discord-requests/'+form.dataset.id,'POST',{action:'approve',member_id:data.member_id});$('dialog').close();await refresh();notify('Käyttöpyyntö hyväksytty.');},'approveError');
   }else if(form.id==='memberForm'){
     await submitForm(form,async()=>{await api('/api/members','POST',data);$('dialog').close();await refresh();notify('Käyttäjä luotu.');},'memberError');
   }else if(form.id==='passwordForm'){
@@ -251,6 +275,7 @@ document.addEventListener('click',async e=>{
   const el=e.target.closest('button,[data-task]');
   if(!el)return;
   if(el.dataset.view){setView(el.dataset.view);return;}
+  if(el.id==='adminLoginToggle'){$('loginForm').hidden=!$('loginForm').hidden;return;}
   if(el.id==='accountButton'){openPassword();return;}
   if(el.id==='logoutButton'){try{await api('/api/logout','POST',{});showLogin();}catch(err){notify(err.message,true);}return;}
   const {action,id}=el.dataset;
@@ -258,6 +283,11 @@ document.addEventListener('click',async e=>{
     if(action==='new-task'){openTask(null,el.dataset.status||'planned',el.dataset.kind||'task');return;}
     if(action==='close-dialog'){$('dialog').close();return;}
     if(action==='new-member'){openMember();return;}
+    if(action==='approve-discord'){openApproval(id);return;}
+    if(action==='deny-discord'){
+      if(!confirm('Hylätäänkö käyttöpyyntö? Sen voi hyväksyä myöhemmin.'))return;
+      try{await api('/api/discord-requests/'+id,'POST',{action:'deny'});await refresh();notify('Käyttöpyyntö hylätty.');}catch(error){notify(error.message,true);}return;
+    }
     if(action==='new-update'){openUpdate();return;}
     if(action==='edit-update'){openUpdate(id);return;}
     if(action==='archive-task'){
@@ -306,3 +336,5 @@ document.addEventListener('drop',async e=>{
 $('dialog').addEventListener('click',e=>{if(e.target===$('dialog'))$('dialog').close();});
 setInterval(()=>{if(state.user&&!$('dialog').open&&!document.hidden&&!state.drag)refresh().catch(()=>{});},20000);
 start();
+
+setInterval(()=>{if(state.user?.role==='admin'&&state.view==='members'&&state.discordEnabled&&!document.hidden&&!$('dialog').open)refresh().catch(()=>{});},15000);

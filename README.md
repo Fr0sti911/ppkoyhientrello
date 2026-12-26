@@ -24,3 +24,13 @@ Tietokantataulut luodaan käynnistyksessä. Ei kirjautumistunnuksia repositorios
 - Tapahtumaloki: automaattiset muutokset ja käsin lisättävät kirjaukset.
 - Käyttäjät: ylläpitäjä luo tiimin tunnukset sekä hallitsee käyttöoikeuksia.
 
+
+## Discord-kirjautuminen ja hyväksyntä
+
+1. Luo sovellus Discord Developer Portalissa (https://discord.com/developers/applications).
+2. Lisää OAuth2 Redirects -kohtaan `https://ppkoyhientrello-production.up.railway.app/auth/discord/callback`.
+3. Lisää Railwayn sovelluspalveluun `DISCORD_CLIENT_ID` ja `DISCORD_CLIENT_SECRET` (salaisuus vain ympäristömuuttujaksi, ei GitHubiin). Jos käytät muuta domainia, aseta myös `DISCORD_REDIRECT_URI` täsmälleen OAuth2-portaalin vastaavaksi.
+4. Kirjaudu ylläpitäjän varakirjautumisella, avaa oma käyttäjätunnuksesi ja yhdistä Discord. Säilytä ylläpitäjän varasalasana.
+5. Jaa sivun osoite. Uudet käyttäjät kirjautuvat Discordilla, ja ylläpitäjä hyväksyy heidät Käyttäjät-välilehdeltä. Hyväksynnässä voi luoda uuden jäsenen tai yhdistää aiempaan jäsentunnukseen.
+
+Vain Discordin identify-oikeus tarvitaan. Roolia, bottia tai Discord-palvelimen jäsenyyttä ei vaadita. Käyttöpyyntö ei anna pääsyä työtauluun. Kun Discord on määritetty, jäsenten salasanakirjautuminen poistuu käytöstä, mutta ylläpitäjän varakirjautuminen jää.
