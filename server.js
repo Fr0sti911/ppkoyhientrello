@@ -46,6 +46,8 @@ async function initialize() {
     'ALTER TABLE tasks ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT \'task\' CHECK (kind IN (\'task\',\'bug\'));' +
     'CREATE TABLE IF NOT EXISTS activity (id uuid PRIMARY KEY, actor_id uuid NOT NULL REFERENCES users(id), task_id uuid REFERENCES tasks(id), action text NOT NULL, details text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());' +
     'CREATE TABLE IF NOT EXISTS comments (id uuid PRIMARY KEY, task_id uuid NOT NULL REFERENCES tasks(id), author_id uuid NOT NULL REFERENCES users(id), body text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());' +
+    'CREATE TABLE IF NOT EXISTS release_notes (id uuid PRIMARY KEY, resource text NOT NULL, details text NOT NULL, version text NOT NULL DEFAULT \'\', published_on date NOT NULL, author_id uuid NOT NULL REFERENCES users(id), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());' +
+    'CREATE INDEX IF NOT EXISTS release_notes_date_idx ON release_notes(published_on DESC, created_at DESC);' +
     'CREATE INDEX IF NOT EXISTS activity_created_idx ON activity(created_at DESC); CREATE INDEX IF NOT EXISTS comments_task_idx ON comments(task_id, created_at); CREATE INDEX IF NOT EXISTS sessions_exp_idx ON sessions(expires_at);'
   );
   const { rows } = await db.query('SELECT count(*)::int AS n FROM users');
@@ -142,13 +144,14 @@ app.use('/api',wrap(auth));
 app.get('/api/me',(req,res)=>res.json({user:req.user}));
 
 app.get('/api/board',wrap(async(req,res)=>{
-  const [tasks,members,activity,comments]=await Promise.all([
+  const [tasks,members,activity,comments,updates]=await Promise.all([
     db.query('SELECT t.*,t.due_date::text AS due_date,u.username AS assignee,c.username AS creator FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id JOIN users c ON c.id=t.created_by ORDER BY t.created_at DESC'),
     db.query('SELECT id,username,role,active FROM users ORDER BY username'),
     db.query('SELECT a.*,u.username AS actor,t.title AS task_title FROM activity a JOIN users u ON u.id=a.actor_id LEFT JOIN tasks t ON t.id=a.task_id ORDER BY a.created_at DESC LIMIT 500'),
-    db.query('SELECT c.*,u.username AS author FROM comments c JOIN users u ON u.id=c.author_id ORDER BY c.created_at ASC')
+    db.query('SELECT c.*,u.username AS author FROM comments c JOIN users u ON u.id=c.author_id ORDER BY c.created_at ASC'),
+    db.query('SELECT n.*,n.published_on::text AS published_on,u.username AS author FROM release_notes n JOIN users u ON u.id=n.author_id ORDER BY n.published_on DESC,n.created_at DESC')
   ]);
-  res.json({tasks:tasks.rows,members:members.rows,activity:activity.rows,comments:comments.rows});
+  res.json({tasks:tasks.rows,members:members.rows,activity:activity.rows,comments:comments.rows,updates:updates.rows});
 }));
 
 function normalizeTask(input, base={}) {
@@ -240,6 +243,42 @@ app.post('/api/activity',wrap(async(req,res)=>{
   if(!detail)throw httpError(400,'Kirjaus ei voi olla tyhjä.');
   await log(db,req.user.id,'manual',detail);
   res.status(201).json({ok:true});
+}));
+
+function normalizeUpdate(input) {
+  const resource=text(input.resource,120);
+  const details=text(input.details,8000);
+  const version=text(input.version,64);
+  const published_on=input.published_on;
+  if(!resource||!details) throw httpError(400,'Kohde ja kuvaus ovat pakollisia.');
+  if(typeof published_on!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(published_on))throw httpError(400,'Virheellinen päivityspäivä.');
+  const d=new Date(published_on+'T00:00:00Z');
+  if(!Number.isFinite(d.getTime())||d.toISOString().slice(0,10)!==published_on)throw httpError(400,'Virheellinen päivityspäivä.');
+  return {resource,details,version,published_on};
+}
+app.post('/api/updates',wrap(async(req,res)=>{
+  const data=normalizeUpdate(req.body||{});
+  const id=randomUUID();
+  await transaction(async(client)=>{
+    await client.query('INSERT INTO release_notes(id,resource,details,version,published_on,author_id) VALUES($1,$2,$3,$4,$5,$6)',[id,data.resource,data.details,data.version,data.published_on,req.user.id]);
+    await log(client,req.user.id,'release','Kirjasi päivityksen: '+data.resource);
+  });
+  res.status(201).json({id});
+}));
+app.patch('/api/updates/:id',wrap(async(req,res)=>{
+  const id=req.params.id;
+  if(!idValid(id))throw httpError(404,'Päivitystä ei löytynyt.');
+  const data=normalizeUpdate(req.body||{});
+  await transaction(async(client)=>{
+    const q=await client.query('SELECT *,published_on::text AS published_on FROM release_notes WHERE id=$1 FOR UPDATE',[id]);
+    const old=q.rows[0];
+    if(!old)throw httpError(404,'Päivitystä ei löytynyt.');
+    if(old.author_id!==req.user.id&&req.user.role!=='admin')throw httpError(403,'Voit muokata vain omia kirjauksiasi.');
+    if(['resource','details','version','published_on'].every(k=>data[k]===old[k]))return;
+    await client.query('UPDATE release_notes SET resource=$2,details=$3,version=$4,published_on=$5,updated_at=now() WHERE id=$1',[id,data.resource,data.details,data.version,data.published_on]);
+    await log(client,req.user.id,'release','Muokkasi päivityskirjausta: '+data.resource);
+  });
+  res.json({ok:true});
 }));
 
 app.post('/api/members',admin,wrap(async(req,res)=>{

@@ -20,6 +20,7 @@ Tietokantataulut luodaan käynnistyksessä. Ei kirjautumistunnuksia repositorios
 - Tehtävät: lisää, muokkaa, siirrä vaiheesta toiseen, kommentoi ja arkistoi.
 - Bugit: erillinen bugitaulu, jossa ilmoitukset, korjaus ja testaus.
 - Aikataulu: määräajan mukaan järjestetty tehtävä- ja bugilista.
+- Päivitysloki: käsin kirjattavat palvelinpäivitykset, päivämäärä, kohde, kuvaus ja versio.
 - Tapahtumaloki: automaattiset muutokset ja käsin lisättävät kirjaukset.
 - Käyttäjät: ylläpitäjä luo tiimin tunnukset sekä hallitsee käyttöoikeuksia.
 

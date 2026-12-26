@@ -3,10 +3,10 @@ const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;
 const statuses=[['planned','Suunnitteilla'],['doing','Työn alla'],['testing','Testauksessa'],['done','Valmiit']];
 const bugStatuses=[['planned','Ilmoitettu'],['doing','Korjauksessa'],['testing','Testauksessa'],['done','Korjattu']];
 const priorities=[['low','Matala'],['normal','Normaali'],['high','Korkea'],['urgent','Kiireellinen']];
-const names={board:'Tehtävätaulu',bugs:'Bugit',schedule:'Aikataulu',activity:'Tapahtumaloki',archive:'Arkisto',members:'Käyttäjät'};
+const names={board:'Tehtävätaulu',bugs:'Bugit',schedule:'Aikataulu',updates:'Päivitysloki',activity:'Tapahtumaloki',archive:'Arkisto',members:'Käyttäjät'};
 const statusName=(key,kind='task')=>(kind==='bug'?bugStatuses:statuses).find(x=>x[0]===key)?.[1]||key;
 const priorityName=key=>priorities.find(x=>x[0]===key)?.[1]||key;
-const state={user:null,view:'board',tasks:[],members:[],activity:[],comments:[],search:'',person:'',status:'',drag:null};
+const state={user:null,view:'board',tasks:[],members:[],activity:[],comments:[],updates:[],search:'',person:'',status:'',drag:null};
 let toastTimer;
 const timeFormatter=new Intl.DateTimeFormat('fi-FI',{timeZone:'Europe/Helsinki',dateStyle:'short',timeStyle:'short'});
 const longToday=new Intl.DateTimeFormat('fi-FI',{timeZone:'Europe/Helsinki',weekday:'long',day:'numeric',month:'long',year:'numeric'});
@@ -66,7 +66,7 @@ function filterToolbar(type){
   for(const member of state.members)personOptions+=option(member.id,member.username,state.person);
   let statusOptions=option('','Kaikki tilat',state.status);
   for(const [key,name] of [['planned','Avoin'],['doing','Työn alla / korjauksessa'],['testing','Testauksessa'],['done','Valmis / korjattu']])statusOptions+=option(key,name,state.status);
-  return '<div class="toolbar"><div class="toolbar-left"><div class="search-wrap"><input id="filterSearch" placeholder="'+(type==='activity'?'Hae lokista':type==='bugs'?'Hae bugeja':'Hae tehtäviä')+'" aria-label="Haku" value="'+esc(state.search)+'"></div><select id="filterPerson" aria-label="Suodata henkilön mukaan">'+personOptions+'</select>'+(type==='schedule'?'<select id="filterStatus" aria-label="Suodata tilan mukaan">'+statusOptions+'</select>':'')+'</div><div class="toolbar-right"><span class="count-label" id="resultCount"></span></div></div>';
+  return '<div class="toolbar"><div class="toolbar-left"><div class="search-wrap"><input id="filterSearch" placeholder="'+(type==='activity'||type==='updates'?'Hae lokista':type==='bugs'?'Hae bugeja':'Hae tehtäviä')+'" aria-label="Haku" value="'+esc(state.search)+'"></div><select id="filterPerson" aria-label="Suodata henkilön mukaan">'+personOptions+'</select>'+(type==='schedule'?'<select id="filterStatus" aria-label="Suodata tilan mukaan">'+statusOptions+'</select>':'')+'</div><div class="toolbar-right"><span class="count-label" id="resultCount"></span></div></div>';
 }
 function setView(view){
   if(view==='members'&&state.user?.role!=='admin')return;
@@ -84,6 +84,8 @@ function renderView(){
     content=pageHeader('Bugit','Ilmoita viat, seuraa korjauksia ja testaa muutokset.',addBugButton)+filterToolbar('bugs');
   }else if(state.view==='schedule'){
     content=pageHeader('Aikataulu','Tehtävät ja bugit järjestettynä määräajan mukaan.',addTaskButton)+filterToolbar('schedule');
+  }else if(state.view==='updates'){
+    content=pageHeader('Päivitysloki','Palvelimelle tehdyt päivitykset.','<button class="primary-button" data-action="new-update">+ Kirjaa päivitys</button>')+filterToolbar('updates');
   }else if(state.view==='activity'){
     content=pageHeader('Tapahtumaloki','Tiimin tekemiset ja tehtävien muutokset.')+
       '<form id="activityForm" class="activity-compose"><label>Uusi merkintä<input name="details" maxlength="2000" placeholder="Esim. korjasi ajoneuvojen virheet" required></label><button class="primary-button" type="submit">Lisää merkintä</button></form>'+filterToolbar('activity');
@@ -134,6 +136,19 @@ function renderResults(){
     const tasks=filteredTasks(state.view==='archive').sort((a,b)=>(a.due_date||'9999-99-99').localeCompare(b.due_date||'9999-99-99')||a.title.localeCompare(b.title));
     target.innerHTML='<div class="table-panel">'+(tasks.length?'<table class="table"><thead><tr><th>Tehtävä</th><th>Tila</th><th>Vastuuhenkilö</th><th>Prioriteetti</th><th>Määräaika</th></tr></thead><tbody>'+tasks.map(t=>'<tr data-task="'+esc(t.id)+'" tabindex="0"><td class="table-title">'+esc(t.title)+(t.kind==='bug'?' <span class="priority urgent">Bugi</span>':'')+'</td><td><span class="table-status"><span class="status-dot '+esc(t.status)+'"></span>'+esc(statusName(t.status,t.kind))+'</span></td><td>'+assignee(t)+'</td><td>'+priorityTag(t)+'</td><td>'+due(t)+'</td></tr>').join('')+'</tbody></table>':empty(state.view==='archive'?'Arkisto on tyhjä':'Ei tehtäviä','Tehtävät tulevat näkyviin tähän.'))+'</div>';
     setCount(tasks.length+' tehtävää');
+  }else if(state.view==='updates'){
+    const q=state.search.trim().toLowerCase();
+    const rows=(state.updates||[]).filter(n=>!state.person||n.author_id===state.person).filter(n=>!q||[n.resource,n.details,n.version,n.author].join(' ').toLowerCase().includes(q));
+    let lastDate='';
+    const entries=rows.map(n=>{
+      const dateHeader=n.published_on!==lastDate?'<h2 class="release-date">'+esc(shortDate(n.published_on))+'</h2>':'';
+      lastDate=n.published_on;
+      const editable=n.author_id===state.user.id||state.user.role==='admin';
+      const edit=editable?'<button class="secondary-button release-edit" data-action="edit-update" data-id="'+esc(n.id)+'">Muokkaa</button>':'';
+      return dateHeader+'<article class="release-entry"><div class="release-entry-head"><div class="release-title"><h3>'+esc(n.resource)+'</h3>'+(n.version?'<span class="priority release-version">'+esc(n.version)+'</span>':'')+'</div>'+edit+'</div><p class="release-details">'+esc(n.details)+'</p><div class="release-meta">'+avatar(n.author)+'<div><strong>'+esc(n.author)+'</strong><span>Kirjattu '+esc(dateTime(n.created_at))+'</span></div></div></article>';
+    });
+    target.innerHTML=rows.length?'<div class="release-feed">'+entries.join('')+'</div>':'<div class="table-panel">'+empty('Ei päivityksiä','Kirjaa ensimmäinen palvelimelle tehty päivitys.')+'</div>';
+    setCount(rows.length+' päivitystä');
   }else if(state.view==='activity'){
     const q=state.search.trim().toLowerCase();
     const rows=state.activity.filter(a=>!state.person||a.actor_id===state.person).filter(a=>!q||[a.actor,a.details,a.task_title||''].join(' ').toLowerCase().includes(q));
@@ -177,6 +192,12 @@ function openTask(id=null,defaultStatus='planned',defaultKind=state.view==='bugs
   }
   showDialog(title,form);
 }
+function openUpdate(id=null){
+  const n=id?(state.updates||[]).find(x=>x.id===id):null;
+  if(id&&!n){notify('Päivitystä ei löytynyt.',true);return;}
+  if(n&&n.author_id!==state.user.id&&state.user.role!=='admin'){notify('Et voi muokata tätä päivitystä.',true);return;}
+  showDialog(n?'Muokkaa päivitystä':'Kirjaa päivitys','<form id="updateForm" class="form-stack" data-id="'+esc(n?.id||'')+'"><label>Kohde / resurssi<input name="resource" maxlength="120" required autofocus placeholder="Esim. nn_mechanic" value="'+esc(n?.resource||'')+'"></label><label>Mitä päivitettiin?<textarea name="details" maxlength="8000" required placeholder="Kerro mitä palvelimelle muutettiin...">'+esc(n?.details||'')+'</textarea></label><div class="form-grid"><label>Päivityspäivä<input name="published_on" type="date" required value="'+esc(n?.published_on||dateKey())+'"></label><label>Versio (valinnainen)<input name="version" maxlength="64" placeholder="Esim. 1.2.0" value="'+esc(n?.version||'')+'"></label></div><div id="updateError" class="form-error" role="alert"></div><div class="dialog-actions"><button type="button" class="secondary-button" data-action="close-dialog">Peruuta</button><button type="submit" class="primary-button">'+(n?'Tallenna muutokset':'Kirjaa päivitys')+'</button></div></form>');
+}
 function openMember(){
   showDialog('Uusi käyttäjä','<form id="memberForm" class="form-stack"><label>Käyttäjätunnus<input name="username" required minlength="2" maxlength="32" pattern="[A-Za-z0-9._-]{2,32}" autocomplete="off"></label><label>Väliaikainen salasana<input name="password" type="password" required minlength="12" maxlength="256" autocomplete="new-password"></label><p class="subtle-text">Jaa salasana käyttäjälle turvallisesti. Hän voi vaihtaa salasanansa kirjautumisen jälkeen.</p><div id="memberError" class="form-error"></div><div class="dialog-actions"><button type="button" data-action="close-dialog" class="secondary-button">Peruuta</button><button type="submit" class="primary-button">Luo käyttäjä</button></div></form>');
 }
@@ -212,6 +233,12 @@ document.addEventListener('submit',async e=>{
     await submitForm(form,async()=>{
       const id=form.dataset.id;await api('/api/tasks/'+id+'/comments','POST',data);await refresh();openTask(id);notify('Kommentti lisätty.');
     },'commentError');
+  }else if(form.id==='updateForm'){
+    await submitForm(form,async()=>{
+      const id=form.dataset.id;
+      await api(id?'/api/updates/'+id:'/api/updates',id?'PATCH':'POST',data);
+      $('dialog').close();await refresh();notify(id?'Päivitys tallennettu.':'Päivitys kirjattu.');
+    },'updateError');
   }else if(form.id==='activityForm'){
     await submitForm(form,async()=>{await api('/api/activity','POST',data);form.reset();await refresh();notify('Merkintä lisätty.');});
   }else if(form.id==='memberForm'){
@@ -231,6 +258,8 @@ document.addEventListener('click',async e=>{
     if(action==='new-task'){openTask(null,el.dataset.status||'planned',el.dataset.kind||'task');return;}
     if(action==='close-dialog'){$('dialog').close();return;}
     if(action==='new-member'){openMember();return;}
+    if(action==='new-update'){openUpdate();return;}
+    if(action==='edit-update'){openUpdate(id);return;}
     if(action==='archive-task'){
       const archived=el.dataset.archived==='true';
       if(!archived&&!confirm('Arkistoidaanko tehtävä? Tehtävän voi palauttaa myöhemmin.'))return;
