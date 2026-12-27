@@ -34,3 +34,9 @@ Tietokantataulut luodaan käynnistyksessä. Ei kirjautumistunnuksia repositorios
 5. Jaa sivun osoite. Uudet käyttäjät kirjautuvat Discordilla, ja ylläpitäjä hyväksyy heidät Käyttäjät-välilehdeltä. Hyväksynnässä voi luoda uuden jäsenen tai yhdistää aiempaan jäsentunnukseen.
 
 Vain Discordin identify-oikeus tarvitaan. Roolia, bottia tai Discord-palvelimen jäsenyyttä ei vaadita. Käyttöpyyntö ei anna pääsyä työtauluun. Kun Discord on määritetty, jäsenten salasanakirjautuminen poistuu käytöstä, mutta ylläpitäjän varakirjautuminen jää.
+
+## Ticketbotin automaattiset bugiraportit
+
+Aseta Railwayn työtaulupalveluun vähintään 32-merkkinen satunnainen `BUG_REPORT_API_KEY`. Pidä avain salassa. Ticketbotin UpCloud-palvelimen .env-tiedostoon asetetaan sama avain, `BUG_REPORT_API_URL=https://ppkoyhientrello-production.up.railway.app/api/integrations/discord/bugs` sekä `BUG_REPORT_CATEGORY_ID`.
+
+Automaattisesti tuodut raportit näkyvät Bugit → Ilmoitettu -sarakkeessa. Tuodaan vain alkuperäisen lomakkeen vastaukset, ilmoittajan Discord-nimi, ilmoitusaika ja alkuperäisen ticket-viestin linkki; ei koko keskustelua tai myöhempiä liitteitä. Sama Discord-kanava voi luoda vain yhden raportin. API ei anna pääsyä työtaulun sisältöön.

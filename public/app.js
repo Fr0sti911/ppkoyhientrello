@@ -111,7 +111,7 @@ function filteredTasks(archived=false){
     .filter(t=>state.view==='board'?t.kind!=='bug':state.view==='bugs'?t.kind==='bug':true)
     .filter(t=>!state.person||t.assignee_id===state.person)
     .filter(t=>!state.status||t.status===state.status)
-    .filter(t=>!q||[t.title,t.description,t.assignee||''].join(' ').toLowerCase().includes(q));
+    .filter(t=>!q||[t.title,t.description,t.assignee||'',t.source_reporter||''].join(' ').toLowerCase().includes(q));
 }
 function priorityTag(task){return '<span class="priority '+esc(task.priority)+'">'+esc(priorityName(task.priority))+'</span>';}
 function assignee(task){
@@ -124,7 +124,7 @@ function due(task){
 function taskCard(task){
   const comments=state.comments.filter(c=>c.task_id===task.id).length;
   return '<article class="task-card" role="button" tabindex="0" draggable="true" data-task="'+esc(task.id)+'" aria-label="'+esc(task.title)+'">'+
-    '<div class="task-card-top">'+priorityTag(task)+(comments?'<span class="comment-count">'+comments+' kommenttia</span>':'')+'</div>'+
+    '<div class="task-card-top">'+priorityTag(task)+(task.source_discord_channel_id?'<span class="comment-count">Discord</span>':comments?'<span class="comment-count">'+comments+' kommenttia</span>':'')+'</div>'+
     '<h3>'+esc(task.title)+'</h3>'+(task.description?'<p>'+esc(task.description)+'</p>':'')+
     '<div class="task-meta">'+assignee(task)+due(task)+'</div></article>';
 }
@@ -182,7 +182,8 @@ function openTask(id=null,defaultStatus='planned',defaultKind=state.view==='bugs
   const assigneeOptions=option('','Ei vastuuhenkilöä',task?.assignee_id||'')+members.map(m=>option(m.id,m.username,task?.assignee_id)).join('');
   const inactive=archived?' disabled':'';
   const comments=task?state.comments.filter(c=>c.task_id===task.id):[];
-  let form='<form id="taskForm" class="form-stack" data-id="'+esc(task?.id||'')+'"><input type="hidden" name="kind" value="'+esc(kind)+'">'+
+  const discordSource=task?.source_discord_channel_id&&/^\d{17,20}$/.test(task.source_discord_guild_id)&&/^\d{17,20}$/.test(task.source_discord_channel_id)&&/^\d{17,20}$/.test(task.source_discord_message_id)?'<div class="discord-account"><strong>Discord-bugiraportti</strong><p>Ilmoittaja: '+esc(task.source_reporter)+' · '+esc(dateTime(task.source_reported_at))+'</p><a class="task-link" href="https://discord.com/channels/'+esc(task.source_discord_guild_id)+'/'+esc(task.source_discord_channel_id)+'/'+esc(task.source_discord_message_id)+'" target="_blank" rel="noopener noreferrer">Avaa alkuperäinen ticket Discordissa</a></div>':'';
+  let form=discordSource+'<form id="taskForm" class="form-stack" data-id="'+esc(task?.id||'')+'"><input type="hidden" name="kind" value="'+esc(kind)+'">'+
     '<label>'+(isBug?'Bugin otsikko':'Tehtävän nimi')+'<input name="title" maxlength="120" required autofocus value="'+esc(task?.title||'')+'" placeholder="'+(isBug?'Tiivistä virhe':'Kirjoita tehtävän nimi')+'"'+inactive+'></label>'+
     '<label>Kuvaus<textarea name="description" maxlength="8000" placeholder="'+(isBug?'Mitä tapahtui, missä ja miten virhe toistetaan?':'Mitä tehtävään kuuluu?')+'"'+inactive+'>'+esc(task?.description||'')+'</textarea></label>'+
     '<div class="form-grid"><label>Tila<select name="status"'+inactive+'>'+(isBug?bugStatuses:statuses).map(([v,l])=>option(v,l,task?.status||defaultStatus)).join('')+'</select></label>'+

@@ -21,6 +21,7 @@ const discordEnabled = Boolean(process.env.DISCORD_CLIENT_ID && process.env.DISC
 const discordRedirect = process.env.DISCORD_REDIRECT_URI || 'https://ppkoyhientrello-production.up.railway.app/auth/discord/callback';
 const oauthCookie = 'pp_discord_state';
 const secureCookie = process.env.NODE_ENV==='production';
+const bugReportKey=process.env.BUG_REPORT_API_KEY||'';
 
 function hashPassword(password) {
   const salt = randomBytes(16).toString('hex');
@@ -55,6 +56,14 @@ async function initialize() {
     'CREATE INDEX IF NOT EXISTS activity_created_idx ON activity(created_at DESC); CREATE INDEX IF NOT EXISTS comments_task_idx ON comments(task_id, created_at); CREATE INDEX IF NOT EXISTS sessions_exp_idx ON sessions(expires_at);'
   );
   await db.query(`
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS integration_actor boolean NOT NULL DEFAULT false;
+    CREATE UNIQUE INDEX IF NOT EXISTS users_integration_actor_unique ON users(integration_actor) WHERE integration_actor=true;
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_discord_channel_id text;
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_discord_guild_id text;
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_discord_message_id text;
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_reporter text;
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_reported_at timestamptz;
+    CREATE UNIQUE INDEX IF NOT EXISTS tasks_discord_channel_unique ON tasks(source_discord_channel_id) WHERE source_discord_channel_id IS NOT NULL;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS discord_id text;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS discord_username text;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS discord_name text;
@@ -232,14 +241,45 @@ app.post('/api/logout',wrap(async(req,res)=>{
   res.clearCookie(cookieName,{httpOnly:true,secure:process.env.NODE_ENV==='production',sameSite:'lax',path:'/'});
   res.json({ok:true});
 }));
+// The ticket bot can submit bugs only. It never receives user sessions or board data.
+app.post('/api/integrations/discord/bugs',wrap(async(req,res)=>{
+  if(bugReportKey.length<32)return res.status(503).json({error:'Integraatio ei ole käytössä.'});
+  const authHeader=req.get('authorization')||'';
+  if(!authHeader.startsWith('Bearer ')||authHeader.length>1024||!timingSafeEqual(Buffer.from(digestToken(authHeader.slice(7)),'hex'),Buffer.from(digestToken(bugReportKey),'hex')))return res.status(401).json({error:'Virheellinen integraatioavain.'});
+  const body=req.body||{};
+  if(![body.guild_id,body.channel_id,body.message_id].every(discordIdValid))throw httpError(400,'Virheellinen Discord-tunniste.');
+  const title=text(body.title,120), description=text(body.description,8000), reporter=text(body.reporter,160);
+  if(!title||!description||!reporter)throw httpError(400,'Bugiraportin tiedot puuttuvat.');
+  const reportedAt=typeof body.reported_at==='string'?new Date(body.reported_at):new Date(NaN);
+  if(!Number.isFinite(reportedAt.getTime()))throw httpError(400,'Virheellinen ilmoitusaika.');
+  const result=await transaction(async(client)=>{
+    const existing=(await client.query('SELECT id FROM tasks WHERE source_discord_channel_id=$1',[body.channel_id])).rows[0];
+    if(existing)return {id:existing.id,created:false};
+    let actor=(await client.query('SELECT id FROM users WHERE integration_actor=true')).rows[0];
+    if(!actor){
+      const id=randomUUID();
+      await client.query("INSERT INTO users(id,username,password_hash,role,active,integration_actor) VALUES($1,$2,$3,'member',false,true) ON CONFLICT(integration_actor) WHERE integration_actor=true DO NOTHING",[id,'discord-bot-'+id.slice(0,8),hashPassword(randomBytes(32).toString('hex'))]);
+      actor=(await client.query('SELECT id FROM users WHERE integration_actor=true')).rows[0];
+    }
+    const id=randomUUID();
+    const inserted=await client.query("INSERT INTO tasks(id,title,description,status,priority,created_by,kind,source_discord_channel_id,source_discord_guild_id,source_discord_message_id,source_reporter,source_reported_at) VALUES($1,$2,$3,'planned','normal',$4,'bug',$5,$6,$7,$8,$9) ON CONFLICT(source_discord_channel_id) WHERE source_discord_channel_id IS NOT NULL DO NOTHING RETURNING id",[id,title,description,actor.id,body.channel_id,body.guild_id,body.message_id,reporter,reportedAt]);
+    if(!inserted.rowCount){
+      const row=(await client.query('SELECT id FROM tasks WHERE source_discord_channel_id=$1',[body.channel_id])).rows[0];
+      return {id:row.id,created:false};
+    }
+    await log(client,actor.id,'created','Discordista saapui bugiraportti: '+title,id);
+    return {id,created:true};
+  });
+  res.status(result.created?201:200).json(result);
+}));
 app.use('/api',wrap(auth));
 app.get('/api/me',(req,res)=>res.json({user:req.user}));
 
 app.get('/api/board',wrap(async(req,res)=>{
   const [tasks,members,activity,comments,updates,requests]=await Promise.all([
     db.query('SELECT t.*,t.due_date::text AS due_date,u.username AS assignee,c.username AS creator FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id JOIN users c ON c.id=t.created_by ORDER BY t.created_at DESC'),
-    db.query('SELECT id,username,role,active,discord_id,discord_username,discord_name FROM users ORDER BY username'),
-    db.query('SELECT a.*,u.username AS actor,t.title AS task_title FROM activity a JOIN users u ON u.id=a.actor_id LEFT JOIN tasks t ON t.id=a.task_id ORDER BY a.created_at DESC LIMIT 500'),
+    db.query('SELECT id,username,role,active,discord_id,discord_username,discord_name FROM users WHERE integration_actor=false ORDER BY username'),
+    db.query('SELECT a.*,CASE WHEN u.integration_actor THEN \'Discord\' ELSE u.username END AS actor,t.title AS task_title FROM activity a JOIN users u ON u.id=a.actor_id LEFT JOIN tasks t ON t.id=a.task_id ORDER BY a.created_at DESC LIMIT 500'),
     db.query('SELECT c.*,u.username AS author FROM comments c JOIN users u ON u.id=c.author_id ORDER BY c.created_at ASC'),
     db.query('SELECT n.*,n.published_on::text AS published_on,u.username AS author FROM release_notes n JOIN users u ON u.id=n.author_id ORDER BY n.published_on DESC,n.created_at DESC'),
     req.user.role==='admin'?db.query("SELECT discord_id,discord_username,discord_name,status,requested_at FROM discord_requests WHERE status<>'approved' ORDER BY requested_at DESC"):Promise.resolve({rows:[]})
@@ -386,7 +426,7 @@ app.post('/api/discord-requests/:id',admin,wrap(async(req,res)=>{
       return;
     }
     if(memberId){
-      const linked=await client.query("UPDATE users SET discord_id=$2,discord_username=$3,discord_name=$4 WHERE id=$1 AND active=true AND role='member' AND discord_id IS NULL RETURNING id",[memberId,discordId,request.discord_username,request.discord_name]);
+      const linked=await client.query("UPDATE users SET discord_id=$2,discord_username=$3,discord_name=$4 WHERE id=$1 AND active=true AND role='member' AND discord_id IS NULL AND integration_actor=false RETURNING id",[memberId,discordId,request.discord_username,request.discord_name]);
       if(!linked.rowCount)throw httpError(400,'Valittua tunnusta ei voi yhdistää.');
     }else{
       const base=request.discord_username.toLowerCase().replace(/[^a-z0-9._-]/g,'').slice(0,22)||'discord';
@@ -421,7 +461,7 @@ app.patch('/api/members/:id',admin,wrap(async(req,res)=>{
   if(id===req.user.id)throw httpError(400,'Et voi sulkea omaa tunnustasi.');
   if(typeof req.body?.active!=='boolean')throw httpError(400,'Virheellinen tila.');
   await transaction(async(client)=>{
-    const q=await client.query('UPDATE users SET active=$2 WHERE id=$1 AND role=\'member\' RETURNING username',[id,req.body.active]);
+    const q=await client.query('UPDATE users SET active=$2 WHERE id=$1 AND role=\'member\' AND integration_actor=false RETURNING username',[id,req.body.active]);
     if(!q.rowCount)throw httpError(404,'Käyttäjää ei löytynyt.');
     if(!req.body.active)await client.query('DELETE FROM sessions WHERE user_id=$1',[id]);
     await log(client,req.user.id,'member',(req.body.active?'Aktivoi käyttäjän ':'Sulki käyttäjän ')+q.rows[0].username);
