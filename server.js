@@ -64,6 +64,10 @@ async function initialize() {
     ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_reporter text;
     ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_reported_at timestamptz;
     CREATE UNIQUE INDEX IF NOT EXISTS tasks_discord_channel_unique ON tasks(source_discord_channel_id) WHERE source_discord_channel_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS discord_bug_imports (channel_id text PRIMARY KEY, task_id uuid NOT NULL);
+    INSERT INTO discord_bug_imports(channel_id,task_id)
+      SELECT source_discord_channel_id,id FROM tasks WHERE source_discord_channel_id IS NOT NULL
+      ON CONFLICT(channel_id) DO NOTHING;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS discord_id text;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS discord_username text;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS discord_name text;
@@ -253,18 +257,24 @@ app.post('/api/integrations/discord/bugs',wrap(async(req,res)=>{
   const reportedAt=typeof body.reported_at==='string'?new Date(body.reported_at):new Date(NaN);
   if(!Number.isFinite(reportedAt.getTime()))throw httpError(400,'Virheellinen ilmoitusaika.');
   const result=await transaction(async(client)=>{
-    const existing=(await client.query('SELECT id FROM tasks WHERE source_discord_channel_id=$1',[body.channel_id])).rows[0];
-    if(existing)return {id:existing.id,created:false};
+    // Keep an import receipt even if the actual bug is later deleted.
+    const id=randomUUID();
+    const claim=await client.query('INSERT INTO discord_bug_imports(channel_id,task_id) VALUES($1,$2) ON CONFLICT(channel_id) DO NOTHING RETURNING task_id',[body.channel_id,id]);
+    if(!claim.rowCount){
+      const existing=(await client.query('SELECT task_id FROM discord_bug_imports WHERE channel_id=$1',[body.channel_id])).rows[0];
+      return {id:existing.task_id,created:false};
+    }
     let actor=(await client.query('SELECT id FROM users WHERE integration_actor=true')).rows[0];
     if(!actor){
       const id=randomUUID();
       await client.query("INSERT INTO users(id,username,password_hash,role,active,integration_actor) VALUES($1,$2,$3,'member',false,true) ON CONFLICT(integration_actor) WHERE integration_actor=true DO NOTHING",[id,'discord-bot-'+id.slice(0,8),hashPassword(randomBytes(32).toString('hex'))]);
       actor=(await client.query('SELECT id FROM users WHERE integration_actor=true')).rows[0];
     }
-    const id=randomUUID();
     const inserted=await client.query("INSERT INTO tasks(id,title,description,status,priority,created_by,kind,source_discord_channel_id,source_discord_guild_id,source_discord_message_id,source_reporter,source_reported_at) VALUES($1,$2,$3,'planned','normal',$4,'bug',$5,$6,$7,$8,$9) ON CONFLICT(source_discord_channel_id) WHERE source_discord_channel_id IS NOT NULL DO NOTHING RETURNING id",[id,title,description,actor.id,body.channel_id,body.guild_id,body.message_id,reporter,reportedAt]);
     if(!inserted.rowCount){
       const row=(await client.query('SELECT id FROM tasks WHERE source_discord_channel_id=$1',[body.channel_id])).rows[0];
+      if(!row)throw httpError(409,'Raporttia käsitellään. Yritä uudelleen.');
+      await client.query('UPDATE discord_bug_imports SET task_id=$2 WHERE channel_id=$1',[body.channel_id,row.id]);
       return {id:row.id,created:false};
     }
     await log(client,actor.id,'created','Discordista saapui bugiraportti: '+title,id);
@@ -343,6 +353,22 @@ app.patch('/api/tasks/:id',wrap(async(req,res)=>{
     if(!changes.length) return;
     await client.query('UPDATE tasks SET title=$2,description=$3,status=$4,priority=$5,assignee_id=$6,due_date=$7,updated_at=now() WHERE id=$1',[old.id,data.title,data.description,data.status,data.priority,data.assignee_id,data.due_date]);
     await log(client,req.user.id,'updated',changes.join(', '),old.id);
+  });
+  res.json({ok:true});
+}));
+app.delete('/api/tasks/:id',admin,wrap(async(req,res)=>{
+  const id=req.params.id;
+  if(!idValid(id))throw httpError(404,'Tehtävää ei löytynyt.');
+  await transaction(async(client)=>{
+    const task=(await client.query('SELECT id,title,kind,source_discord_channel_id FROM tasks WHERE id=$1 FOR UPDATE',[id])).rows[0];
+    if(!task)throw httpError(404,'Tehtävää ei löytynyt.');
+    if(task.source_discord_channel_id){
+      await client.query('INSERT INTO discord_bug_imports(channel_id,task_id) VALUES($1,$2) ON CONFLICT(channel_id) DO NOTHING',[task.source_discord_channel_id,id]);
+    }
+    await client.query('DELETE FROM comments WHERE task_id=$1',[id]);
+    await client.query('UPDATE activity SET task_id=NULL WHERE task_id=$1',[id]);
+    await client.query('DELETE FROM tasks WHERE id=$1',[id]);
+    await log(client,req.user.id,'deleted','Poisti pysyvästi '+(task.kind==='bug'?'bugin':'tehtävän')+': '+task.title);
   });
   res.json({ok:true});
 }));

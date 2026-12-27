@@ -191,7 +191,8 @@ function openTask(id=null,defaultStatus='planned',defaultKind=state.view==='bugs
     '<label>Vastuuhenkilö<select name="assignee_id"'+inactive+'>'+assigneeOptions+'</select></label>'+
     '<label>Määräaika<input name="due_date" type="date" value="'+esc(task?.due_date||'')+'"'+inactive+'></label></div>'+
     '<div class="form-error" id="taskError" role="alert"></div><div class="dialog-actions">'+
-    (task?'<button type="button" class="'+(archived?'secondary-button':'danger-button')+'" data-action="archive-task" data-id="'+esc(task.id)+'" data-archived="'+String(archived)+'">'+(archived?(isBug?'Palauta bugi':'Palauta tehtävä'):'Arkistoi')+'</button>':'')+
+    (task&&state.user.role==='admin'?'<button type="button" class="danger-button" data-action="delete-task" data-id="'+esc(task.id)+'">Poista pysyvästi</button>':'')+
+    (task?'<button type="button" class="secondary-button" data-action="archive-task" data-id="'+esc(task.id)+'" data-archived="'+String(archived)+'">'+(archived?(isBug?'Palauta bugi':'Palauta tehtävä'):'Arkistoi')+'</button>':'')+
     '<button class="secondary-button" type="button" data-action="close-dialog">Sulje</button>'+
     (archived?'':'<button class="primary-button" type="submit">'+(task?'Tallenna muutokset':isBug?'Ilmoita bugi':'Luo tehtävä')+'</button>')+'</div></form>';
   if(task){
@@ -291,6 +292,17 @@ document.addEventListener('click',async e=>{
     }
     if(action==='new-update'){openUpdate();return;}
     if(action==='edit-update'){openUpdate(id);return;}
+    if(action==='delete-task'){
+      if(state.user?.role!=='admin')return;
+      const task=state.tasks.find(t=>t.id===id);
+      if(!task)return;
+      if(!confirm((task.kind==='bug'?'Poistetaanko bugi':'Poistetaanko tehtävä')+' pysyvästi?\n\n'+task.title+'\n\nMyös kommentit poistetaan. Tapahtumaloki säilyy. Poistoa ei voi perua.'))return;
+      el.disabled=true;
+      try{await api('/api/tasks/'+id,'DELETE');$('dialog').close();await refresh();notify(task.kind==='bug'?'Bugi poistettu.':'Tehtävä poistettu.');}
+      catch(err){notify(err.message,true);}
+      finally{if(el.isConnected)el.disabled=false;}
+      return;
+    }
     if(action==='archive-task'){
       const archived=el.dataset.archived==='true';
       if(!archived&&!confirm('Arkistoidaanko tehtävä? Tehtävän voi palauttaa myöhemmin.'))return;

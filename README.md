@@ -40,3 +40,5 @@ Vain Discordin identify-oikeus tarvitaan. Roolia, bottia tai Discord-palvelimen 
 Aseta Railwayn työtaulupalveluun vähintään 32-merkkinen satunnainen `BUG_REPORT_API_KEY`. Pidä avain salassa. Ticketbotin UpCloud-palvelimen .env-tiedostoon asetetaan sama avain, `BUG_REPORT_API_URL=https://ppkoyhientrello-production.up.railway.app/api/integrations/discord/bugs` sekä `BUG_REPORT_CATEGORY_ID`.
 
 Automaattisesti tuodut raportit näkyvät Bugit → Ilmoitettu -sarakkeessa. Tuodaan vain alkuperäisen lomakkeen vastaukset, ilmoittajan Discord-nimi, ilmoitusaika ja alkuperäisen ticket-viestin linkki; ei koko keskustelua tai myöhempiä liitteitä. Sama Discord-kanava voi luoda vain yhden raportin. API ei anna pääsyä työtaulun sisältöön.
+
+Ylläpitäjä voi poistaa tehtävän tai bugin pysyvästi sen tietojen valintaikkunasta. Kommentit poistetaan samalla, tapahtumaloki säilyy. Arkistointi säilyy palautettavana vaihtoehtona. Poistettu Discordista tuotu bugi ei ilmesty uudelleen saman ticketin uudelleenlähetyksestä.
