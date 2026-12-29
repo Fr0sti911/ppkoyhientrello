@@ -22,6 +22,17 @@ const discordRedirect = process.env.DISCORD_REDIRECT_URI || 'https://ppkoyhientr
 const oauthCookie = 'pp_discord_state';
 const secureCookie = process.env.NODE_ENV==='production';
 const bugReportKey=process.env.BUG_REPORT_API_KEY||'';
+const boardPublicUrl='https://ppkoyhientrello-production.up.railway.app/';
+function parseActivityWebhook(raw){
+  if(!raw)return null;
+  try{
+    const target=new URL(raw.trim());
+    if(target.protocol!=='https:'||target.hostname!=='discord.com'||target.port||target.username||target.password||target.search||target.hash||!/^\/api\/(?:v\d+\/)?webhooks\/\d{17,20}\/[A-Za-z0-9._-]+$/.test(target.pathname))throw new Error('Invalid webhook');
+    target.searchParams.set('wait','true');
+    return target.toString();
+  }catch{console.warn('DISCORD_ACTIVITY_WEBHOOK_URL is not a valid Discord webhook URL. Notifications are disabled.');return null;}
+}
+const activityWebhook=parseActivityWebhook(process.env.DISCORD_ACTIVITY_WEBHOOK_URL);
 
 function hashPassword(password) {
   const salt = randomBytes(16).toString('hex');
@@ -56,6 +67,14 @@ async function initialize() {
     'CREATE INDEX IF NOT EXISTS activity_created_idx ON activity(created_at DESC); CREATE INDEX IF NOT EXISTS comments_task_idx ON comments(task_id, created_at); CREATE INDEX IF NOT EXISTS sessions_exp_idx ON sessions(expires_at);'
   );
   await db.query(`
+    CREATE TABLE IF NOT EXISTS discord_activity_outbox (
+      id uuid PRIMARY KEY,
+      payload jsonb NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      next_attempt_at timestamptz NOT NULL DEFAULT now(),
+      attempts integer NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS discord_activity_outbox_due ON discord_activity_outbox(next_attempt_at,created_at);
     ALTER TABLE users ADD COLUMN IF NOT EXISTS integration_actor boolean NOT NULL DEFAULT false;
     CREATE UNIQUE INDEX IF NOT EXISTS users_integration_actor_unique ON users(integration_actor) WHERE integration_actor=true;
     ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_discord_channel_id text;
@@ -105,6 +124,75 @@ async function transaction(fn) {
 }
 async function log(client, actor, action, details, taskId = null) {
   await client.query('INSERT INTO activity (id,actor_id,task_id,action,details) VALUES ($1,$2,$3,$4,$5)',[randomUUID(),actor,taskId,action,details]);
+}
+// An outbox keeps Discord outages from blocking user actions. Only intended assignees can be pinged.
+const discordDisplay=value=>String(value??'').replace(/([\\\x60*_~|>\[\]()])/g,'\\$1').replace(/@/g,'@\u200b').slice(0,512);
+function taskDiscordPayload({task,actor,event,changes='',ping=false}){
+  const isBug=task.kind==='bug';
+  const labels={created:isBug?'Uusi bugiraportti':'Uusi tehtävä',updated:isBug?'Bugia päivitetty':'Tehtävää päivitetty',archived:isBug?'Bugi arkistoitu':'Tehtävä arkistoitu',restored:isBug?'Bugi palautettu':'Tehtävä palautettu',deleted:isBug?'Bugi poistettu':'Tehtävä poistettu'};
+  const colors={created:0x57f287,updated:0x5865f2,archived:0x747f8d,restored:0x57f287,deleted:0xed4245};
+  const assignee=task.assignee_name?discordDisplay(task.assignee_name):'Ei osoitettu';
+  const mention=ping&&task.assignee_active&&discordIdValid(task.assignee_discord_id)?task.assignee_discord_id:null;
+  const fields=[
+    {name:'Tekijä',value:discordDisplay(actor)||'Työtaulu',inline:true},
+    {name:'Vastuuhenkilö',value:assignee,inline:true},
+    {name:'Tila',value:(isBug?bugStatusNames:statusNames)[task.status]||'—',inline:true}
+  ];
+  if(changes)fields.push({name:'Muutos',value:discordDisplay(changes),inline:false});
+  return {
+    username:'PP Työtaulu',
+    ...(mention?{content:'<@'+mention+'>'}:{}),
+    allowed_mentions:{parse:[],users:mention?[mention]:[]},
+    embeds:[{title:labels[event],description:'**'+discordDisplay(task.title)+'**',color:colors[event],url:boardPublicUrl,fields,footer:{text:'Köyhien Trello'},timestamp:new Date().toISOString()}]
+  };
+}
+async function enqueueDiscordTask(client,actorId,taskId,event,changes='',ping=false){
+  if(!activityWebhook)return;
+  const result=await client.query(
+    'SELECT t.title,t.kind,t.status,COALESCE(u.discord_name,u.username) AS assignee_name,u.discord_id AS assignee_discord_id,u.active AS assignee_active,CASE WHEN actor.integration_actor THEN \'Discord\' ELSE actor.username END AS actor_name FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id JOIN users actor ON actor.id=$2 WHERE t.id=$1',
+    [taskId,actorId]
+  );
+  const task=result.rows[0];
+  if(!task)return;
+  const payload=taskDiscordPayload({task,actor:task.actor_name,event,changes,ping});
+  await client.query('INSERT INTO discord_activity_outbox(id,payload) VALUES($1,$2::jsonb)',[randomUUID(),JSON.stringify(payload)]);
+}
+let discordOutboxBusy=false;
+async function drainDiscordOutbox(){
+  if(!activityWebhook||discordOutboxBusy)return;
+  discordOutboxBusy=true;
+  try{
+    for(let i=0;i<8;i++){
+      const outcome=await transaction(async(client)=>{
+        const result=await client.query('SELECT id,payload,attempts FROM discord_activity_outbox WHERE next_attempt_at<=now() ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED');
+        const row=result.rows[0];
+        if(!row)return 'empty';
+        let delay=Math.min(900,5*2**Math.min(row.attempts,8)),reason='network';
+        try{
+          const response=await fetch(activityWebhook,{
+            method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify(row.payload),signal:AbortSignal.timeout(10000)
+          });
+          if(response.ok){
+            await client.query('DELETE FROM discord_activity_outbox WHERE id=$1',[row.id]);
+            return 'sent';
+          }
+          reason=String(response.status);
+          if(response.status===429){
+            const retry=Number(response.headers.get('Retry-After'));
+            if(Number.isFinite(retry)&&retry>0)delay=Math.max(2,Math.ceil(retry)+1);
+          }else if(response.status>=400&&response.status<500){
+            delay=900;
+          }
+        }catch(error){reason=error.name||'network';}
+        await client.query("UPDATE discord_activity_outbox SET attempts=attempts+1,next_attempt_at=now()+($2::int * interval '1 second') WHERE id=$1",[row.id,delay]);
+        console.warn('Discord activity notification pending:',reason);
+        return 'retry';
+      });
+      if(outcome!=='sent')break;
+    }
+  }catch(error){console.warn('Discord activity outbox error:',error.code||error.name);}
+  finally{discordOutboxBusy=false;}
 }
 function sessionToken(req) {
   const part = (req.headers.cookie || '').split(';').map(v=>v.trim()).find(v=>v.startsWith(cookieName+'='));
@@ -278,6 +366,7 @@ app.post('/api/integrations/discord/bugs',wrap(async(req,res)=>{
       return {id:row.id,created:false};
     }
     await log(client,actor.id,'created','Discordista saapui bugiraportti: '+title,id);
+    await enqueueDiscordTask(client,actor.id,id,'created','Tuotu Discordin bugiraportista.');
     return {id,created:true};
   });
   res.status(result.created?201:200).json(result);
@@ -329,6 +418,7 @@ app.post('/api/tasks',wrap(async(req,res)=>{
     await validateAssignee(client,data.assignee_id);
     await client.query('INSERT INTO tasks (id,title,description,status,priority,assignee_id,due_date,created_by,kind) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',[id,data.title,data.description,data.status,data.priority,data.assignee_id,data.due_date,req.user.id,data.kind]);
     await log(client,req.user.id,'created',(data.kind==='bug'?'Ilmoitti bugin "':'Loi tehtävän "')+data.title+'"',id);
+    await enqueueDiscordTask(client,req.user.id,id,'created','',true);
   });
   res.status(201).json({id});
 }));
@@ -353,6 +443,7 @@ app.patch('/api/tasks/:id',wrap(async(req,res)=>{
     if(!changes.length) return;
     await client.query('UPDATE tasks SET title=$2,description=$3,status=$4,priority=$5,assignee_id=$6,due_date=$7,updated_at=now() WHERE id=$1',[old.id,data.title,data.description,data.status,data.priority,data.assignee_id,data.due_date]);
     await log(client,req.user.id,'updated',changes.join(', '),old.id);
+    await enqueueDiscordTask(client,req.user.id,old.id,'updated',changes.join(', '),data.assignee_id!==old.assignee_id||data.status!==old.status);
   });
   res.json({ok:true});
 }));
@@ -367,6 +458,7 @@ app.delete('/api/tasks/:id',admin,wrap(async(req,res)=>{
     }
     await client.query('DELETE FROM comments WHERE task_id=$1',[id]);
     await client.query('UPDATE activity SET task_id=NULL WHERE task_id=$1',[id]);
+    await enqueueDiscordTask(client,req.user.id,id,'deleted');
     await client.query('DELETE FROM tasks WHERE id=$1',[id]);
     await log(client,req.user.id,'deleted','Poisti pysyvästi '+(task.kind==='bug'?'bugin':'tehtävän')+': '+task.title);
   });
@@ -381,6 +473,7 @@ app.post('/api/tasks/:id/archive',wrap(async(req,res)=>{
     if(Boolean(task.archived_at)===archived) return;
     await client.query('UPDATE tasks SET archived_at=CASE WHEN $2 THEN now() ELSE NULL END,updated_at=now() WHERE id=$1',[task.id,archived]);
     await log(client,req.user.id,archived?'archived':'restored',(archived?'Arkistoi ':'Palautti ')+(task.kind==='bug'?'bugin':'tehtävän'),task.id);
+    await enqueueDiscordTask(client,req.user.id,task.id,archived?'archived':'restored','',!archived);
   });
   res.json({ok:true});
 }));
@@ -516,4 +609,8 @@ app.use((err,req,res,next)=>{
 });
 
 await initialize();
+if(activityWebhook){
+  void drainDiscordOutbox();
+  setInterval(()=>{void drainDiscordOutbox();},3000).unref();
+}
 app.listen(port,'0.0.0.0',()=>console.log('PP board listening on port '+port));

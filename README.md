@@ -42,3 +42,9 @@ Aseta Railwayn työtaulupalveluun vähintään 32-merkkinen satunnainen `BUG_REP
 Automaattisesti tuodut raportit näkyvät Bugit → Ilmoitettu -sarakkeessa. Tuodaan vain alkuperäisen lomakkeen vastaukset, ilmoittajan Discord-nimi, ilmoitusaika ja alkuperäisen ticket-viestin linkki; ei koko keskustelua tai myöhempiä liitteitä. Sama Discord-kanava voi luoda vain yhden raportin. API ei anna pääsyä työtaulun sisältöön.
 
 Ylläpitäjä voi poistaa tehtävän tai bugin pysyvästi sen tietojen valintaikkunasta. Kommentit poistetaan samalla, tapahtumaloki säilyy. Arkistointi säilyy palautettavana vaihtoehtona. Poistettu Discordista tuotu bugi ei ilmesty uudelleen saman ticketin uudelleenlähetyksestä.
+
+## Työtaulun ilmoitukset Discordiin (Valvomo)
+
+Luo Valvomoon yksityinen ylläpidon tekstikanava ja sen asetuksista webhook. Kopioi webhookin koko HTTPS-osoite Railwayn työtaulupalvelun salaiseksi muuttujaksi `DISCORD_ACTIVITY_WEBHOOK_URL`. Ei GitHubiin eikä chattiin. Ota uusi muuttuja käyttöön (Deploy).
+
+Webhook lähettää uusien tehtävien ja bugien sekä muokkausten, arkistointien, palautusten ja poistojen ilmoitukset. Mukana on otsikko, tekijä, tila ja vastuuhenkilö, mutta ei kuvauksia tai kommenttien sisältöjä. Uuden osoituksen ja tilamuutoksen yhteydessä aktiivinen vastuuhenkilö tägätään käyttäen työtauluun yhdistetyn Discord-tunnuksen ID:tä. Jos tunnusta ei ole yhdistetty, ilmoituksessa näkyy nimi ilman pingistä. Kanavassa tulee käyttää samoja tai tiukempia näkyvyysrajoituksia kuin työtaululla. Uudet ilmoitukset jonotetaan tietokantaan ja lähetys yritetään uudelleen Discordin virheissä. Ennen webhookin asettamista tehtyjä tapahtumia ei lähetetä takautuvasti.
