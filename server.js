@@ -75,6 +75,7 @@ async function initialize() {
       attempts integer NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS discord_activity_outbox_due ON discord_activity_outbox(next_attempt_at,created_at);
+    DELETE FROM discord_activity_outbox WHERE payload->'embeds'->0->>'title' IN ('Uusi bugiraportti','Bugia päivitetty','Bugi arkistoitu','Bugi palautettu','Bugi poistettu');
     ALTER TABLE users ADD COLUMN IF NOT EXISTS integration_actor boolean NOT NULL DEFAULT false;
     CREATE UNIQUE INDEX IF NOT EXISTS users_integration_actor_unique ON users(integration_actor) WHERE integration_actor=true;
     ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_discord_channel_id text;
@@ -153,7 +154,7 @@ async function enqueueDiscordTask(client,actorId,taskId,event,changes='',ping=fa
     [taskId,actorId]
   );
   const task=result.rows[0];
-  if(!task)return;
+  if(!task||task.kind!=='task')return;
   const payload=taskDiscordPayload({task,actor:task.actor_name,event,changes,ping});
   await client.query('INSERT INTO discord_activity_outbox(id,payload) VALUES($1,$2::jsonb)',[randomUUID(),JSON.stringify(payload)]);
 }
@@ -366,7 +367,6 @@ app.post('/api/integrations/discord/bugs',wrap(async(req,res)=>{
       return {id:row.id,created:false};
     }
     await log(client,actor.id,'created','Discordista saapui bugiraportti: '+title,id);
-    await enqueueDiscordTask(client,actor.id,id,'created','Tuotu Discordin bugiraportista.');
     return {id,created:true};
   });
   res.status(result.created?201:200).json(result);
